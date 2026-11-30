@@ -1,0 +1,365 @@
+project_id: settlement-batch
+display_name: "Settlement Batch Platform (AutoSys)"
+owner_team: batch-platform-sre
+meeting_provider: google_meet
+meeting_url: "https://meet.google.com/ech-gzia-fun"
+stakeholders:
+  - role: oncall_sre
+    email: oncall-sre@example.com
+  - role: dba_lead
+    email: dba-lead@example.com
+  - role: eng_manager
+    email: eng-manager@example.com
+service_catalog:
+  - settlement-batch-service
+  - fx-recon-service
+job_patterns:
+  - "AUTOSYS_EOD_*"
+  - "AUTOSYS_FX_*"
+issue_types:
+  - missing_table_mapping
+  - db_timeout
+  - upstream_feed_delay
+
+databases:
+  # The settlement platform's own database (local demo: Postgres schema bankops, scripts/pg_setup.py).
+  # Diagnosis uses the read-only login. Without BANKOPS_RO_DSN it falls back to the local SQLite mirror.
+  - id: bankops_pg
+    driver: postgres
+    description: >-
+      The settlement platform's own database: AutoSys job state, the job registry, run audit, and the
+      business data (accounts, upstream transaction files, transactions, settlement ledger). Dates are TEXT 'YYYY-MM-DD'.
+    db_schema: bankops
+    dsn_env: BANKOPS_RO_DSN          # read-only login (diagnosis, agents' queries, data checks)
+    write_dsn_env: BANKOPS_FIX_DSN   # limited-write login, used only by approved fixes
+    secret_ref: projects/incidentops/secrets/bankops-ro
+    read_only: true
+    allowed_tables:
+      - BATCH_RUN_AUDIT
+      - AUTOSYS_JOB_STATUS
+      - AUTOSYS_JOB_RUNS
+      - BATCH_TABLE_REGISTRY
+      - ACCOUNTS
+      - UPSTREAM_FILES
+      - TRANSACTIONS
+      - SETTLEMENT_LEDGER_V2
+    masked_columns:
+      - customer_name
+    schema_glossary:
+      BATCH_RUN_AUDIT: "job_id, business_date, target_table, mapping_status, last_successful_run, error_code, rows_loaded, detail"
+      AUTOSYS_JOB_STATUS: "job_name, business_date, status, exit_code, machine, last_start, last_end, updated_by"
+      AUTOSYS_JOB_RUNS: "run_id, job_name, business_date, status, exit_code, started_at, ended_at, triggered_by, note"
+      BATCH_TABLE_REGISTRY: "job_id, target_table, schema_name, enabled, updated_by, updated_at"
+      ACCOUNTS: "account_id, customer_name (masked), branch, currency, balance"
+      UPSTREAM_FILES: "load_id, file_name, feed, branch, business_date, checksum, record_count, total_amount, received_at, status (ACTIVE|REVERSED)"
+      TRANSACTIONS: "txn_id, load_id -> UPSTREAM_FILES, account_id -> ACCOUNTS, business_date, txn_ref, amount, currency, status (POSTED|SETTLED|REVERSED)"
+      SETTLEMENT_LEDGER_V2: "entry_id, business_date, account, amount, currency"
+  - id: batch_audit_db
+    driver: sqlite
+    dsn_env: DB_PATH
+    secret_ref: projects/incidentops/secrets/batch-audit-ro
+    read_only: true
+    allowed_tables:
+      - BATCH_RUN_AUDIT
+      - runbooks
+      - recent_deploys
+    schema_glossary:
+      BATCH_RUN_AUDIT: "job_id, business_date, target_table, mapping_status, last_successful_run, error_code, detail"
+
+# Automatic data-quality checks, run on the application's database while evidence is gathered (and again as
+# part of the live post-check). Each SELECT returns rows only when something is wrong.
+data_checks:
+  - name: duplicate_file_loads
+    description: "The same upstream file (same name and checksum) is loaded more than once for the business date."
+    database: bankops_pg
+    jobs: ["AUTOSYS_EOD_SETTLEMENT"]
+    params: [business_date]
+    sql: >-
+      SELECT file_name, COUNT(*) AS loads, MIN(load_id) AS first_load_id, MAX(load_id) AS last_load_id,
+             SUM(record_count) AS records_loaded
+      FROM UPSTREAM_FILES WHERE business_date = ? AND status = 'ACTIVE'
+      GROUP BY file_name, checksum HAVING COUNT(*) > 1
+  - name: transaction_volume_vs_history
+    description: "Today's active transaction count is more than 30% away from the recent daily average."
+    database: bankops_pg
+    jobs: ["AUTOSYS_EOD_SETTLEMENT"]
+    params: [business_date, business_date]
+    sql: >-
+      WITH today AS (SELECT COUNT(*) AS n FROM TRANSACTIONS WHERE business_date = ? AND status <> 'REVERSED'),
+           hist AS (SELECT COUNT(*)::numeric / NULLIF(COUNT(DISTINCT business_date), 0) AS avg_n
+                    FROM TRANSACTIONS WHERE business_date < ? AND status <> 'REVERSED')
+      SELECT today.n AS today_count, ROUND(hist.avg_n) AS recent_daily_avg
+      FROM today, hist WHERE today.n > 1.3 * hist.avg_n OR today.n < 0.7 * hist.avg_n
+
+# Live context the agents always get at intake (read-only, from the application's own database).
+context_queries:
+  - name: job_status
+    description: "The job's current status in AutoSys."
+    database: bankops_pg
+    params: [job_id]
+    sql: >-
+      SELECT job_name, business_date, status, exit_code, machine, last_end, updated_by
+      FROM AUTOSYS_JOB_STATUS WHERE job_name = ?
+  - name: recent_runs
+    description: "The job's latest runs in AutoSys (newest first)."
+    database: bankops_pg
+    params: [job_id]
+    sql: >-
+      SELECT business_date, status, exit_code, ended_at, triggered_by, note
+      FROM AUTOSYS_JOB_RUNS WHERE job_name = ? ORDER BY run_id DESC LIMIT 3
+
+grounding:
+  data_federation:
+    enabled: true
+    sources:
+      - type: sharepoint
+        site: "Finance-Batch-Runbooks"
+        acl_scope: "sre-batch-readers"
+      - type: servicenow
+        table: "incident"
+        acl_scope: "itsm-read"
+  rag:
+    enabled: true
+    datastore_id: "ds-settlement-runbooks-v1"
+    top_k: 3
+  mcp_servers:
+    - name: servicenow-mcp
+      transport: stdio
+      command: "uvx servicenow-mcp --read-only"
+      enabled: false
+    - name: github-pr-mcp
+      transport: http
+      url: "https://mcp.github.example.com/readonly"
+      enabled: false
+
+remediation:
+  audit_table: BATCH_RUN_AUDIT
+  audit_query: "SELECT * FROM BATCH_RUN_AUDIT WHERE job_id = ? AND business_date = ?"
+  audit_params: [job_id, business_date]
+  audit_agent: db-audit-agent
+  infra_agent: infra-autosys-agent
+  scheduler: autosys
+  # Checks every live fix must pass afterwards (remedies can add their own `verify`). The audit row must be
+  # clean and the project's data_checks must pass too.
+  verify:
+    - name: job_succeeded
+      database: bankops_pg
+      sql: "SELECT status FROM AUTOSYS_JOB_STATUS WHERE job_name = :job_id"
+      expect: SUCCESS
+  verify_audit_clean: true
+  default_remedy: code_fix_pr
+  # code_fix_pr is the `proposal` below; the other remedies are in `remedies`.
+  proposal:
+    description: "A code or config defect caused the failure (e.g. a missing table mapping after a deploy); fix it with a PR."
+    executor: git_pr_and_change
+    action_type: git_pr_and_restart
+    target_env: prod-batch
+    title: "Add SETTLEMENT_LEDGER_V2 mapping for {job_id} & restart job"
+    diff_template: |-
+      --- a/config/batch_table_registry.yaml
+      +++ b/config/batch_table_registry.yaml
+      + {job_id}:
+      +   target_table: SETTLEMENT_LEDGER_V2
+      +   schema: PROD_FINANCE
+    pre_checks:
+      - "BATCH_RUN_AUDIT prior business_date row is OK"
+      - "ServiceNow ticket in In Progress state"
+    rollback_plan: "Revert batch_table_registry.yaml entry and re-trigger previous v2.13.x AutoSys job."
+    post_checks:
+      - "Verify BATCH_RUN_AUDIT mapping_status = OK"
+      - "Confirm AutoSys exit code 0"
+    dry_run: yaml_registry
+    dry_run_params:
+      target_table: SETTLEMENT_LEDGER_V2
+      schema: PROD_FINANCE
+  remedies:
+    force_success:
+      description: >-
+        The job's work actually completed but AutoSys marked it failed because of an environmental issue
+        (agent/host restart, network blip, disk or file-system hiccup after the data was written). Mark the
+        job SUCCESS so downstream jobs continue. Only valid when the audit table shows the run completed cleanly.
+      executor: actions
+      approve_label: "Approve force success"
+      actions:
+        # Local demo system (bankops). Against a real AutoSys this would be one step:
+        #   kind: command   command: [sendevent, -E, CHANGE_STATUS, -s, SUCCESS, -J, "{job_id}"]
+        - name: mark_job_success
+          kind: sql
+          database: bankops_pg
+          sql: >-
+            UPDATE autosys_job_status SET status = 'SUCCESS', exit_code = 0, business_date = :business_date,
+            updated_by = :approver, updated_at = now() WHERE job_name = :job_id
+          expect_rows: 1
+        - name: log_autosys_event
+          kind: sql
+          database: bankops_pg
+          sql: >-
+            INSERT INTO autosys_events (job_name, event, status, business_date, command, sent_by, incident_id)
+            VALUES (:job_id, 'CHANGE_STATUS', 'SUCCESS', :business_date, 'sendevent -E CHANGE_STATUS -s SUCCESS', :approver, :incident_id)
+      direct_when_confident: true
+      action_type: scheduler_change_status
+      target_env: prod-batch
+      title: "Force SUCCESS for {job_id} (business date {business_date})"
+      diff_template: "AutoSys: sendevent -E CHANGE_STATUS -s SUCCESS -J {job_id}   # business date {business_date}"
+      pre_checks:
+        - "BATCH_RUN_AUDIT shows {job_id} completed for {business_date} with no error code"
+        - "Environmental cause confirmed and no longer present"
+      rollback_plan: "Put {job_id} ON_HOLD for {business_date} and re-run it; downstream jobs that already started must be reviewed."
+      post_checks:
+        - "Downstream dependents of {job_id} start and complete"
+      dry_run: scheduler_precheck
+    rerun_job:
+      description: >-
+        The job failed because of a transient environmental issue before its work finished, and the
+        environment has recovered. Re-run the job; no code change is needed.
+      executor: actions
+      approve_label: "Approve re-run"
+      actions:
+        - name: log_autosys_event
+          kind: sql
+          database: bankops_pg
+          sql: >-
+            INSERT INTO autosys_events (job_name, event, status, business_date, command, sent_by, incident_id)
+            VALUES (:job_id, 'FORCE_STARTJOB', NULL, :business_date, 'sendevent -E FORCE_STARTJOB', :approver, :incident_id)
+        - name: run_job
+          kind: sql
+          database: bankops_pg
+          sql: "SELECT simulate_job_run(:job_id, :business_date, :approver)"
+          capture: run_outcome
+      direct_when_confident: true
+      action_type: scheduler_rerun
+      target_env: prod-batch
+      title: "Re-run {job_id} (business date {business_date})"
+      diff_template: "AutoSys: sendevent -E FORCE_STARTJOB -J {job_id}   # business date {business_date}"
+      pre_checks:
+        - "Environmental cause resolved (host, network, storage healthy)"
+        - "No partial output for {business_date} that would be duplicated by a re-run"
+      rollback_plan: "Kill the re-run (sendevent -E KILLJOB -J {job_id}) and put the job ON_HOLD."
+      post_checks:
+        - "BATCH_RUN_AUDIT shows {job_id} OK for {business_date}"
+        - "AutoSys exit code 0"
+      dry_run: none
+    db_config_fix:
+      description: >-
+        The job's target-table mapping is missing or wrong in the BATCH_TABLE_REGISTRY config table (the
+        audit shows MISSING_TABLE_MAPPING), not in code. Repair the registry row and re-run the job; no deploy.
+      executor: actions
+      approve_label: "Approve config fix"
+      params:
+        target_table: SETTLEMENT_LEDGER_V2
+        schema_name: PROD_FINANCE
+      actions:
+        - name: log_registry_change
+          kind: sql
+          database: bankops_pg
+          sql: >-
+            INSERT INTO registry_change_log (job_id, old_value, new_value, changed_by, incident_id)
+            SELECT :job_id,
+                   (SELECT to_jsonb(r) FROM batch_table_registry r WHERE r.job_id = :job_id),
+                   jsonb_build_object('target_table', CAST(:target_table AS text),
+                                      'schema_name', CAST(:schema_name AS text), 'enabled', true),
+                   :approver, :incident_id
+        - name: repair_registry_row
+          kind: sql
+          database: bankops_pg
+          sql: >-
+            INSERT INTO batch_table_registry (job_id, target_table, schema_name, enabled, updated_by, updated_at)
+            VALUES (:job_id, :target_table, :schema_name, TRUE, :approver, now())
+            ON CONFLICT (job_id) DO UPDATE SET target_table = EXCLUDED.target_table,
+              schema_name = EXCLUDED.schema_name, enabled = TRUE, updated_by = EXCLUDED.updated_by, updated_at = now()
+          expect_rows: 1
+        - name: log_autosys_event
+          kind: sql
+          database: bankops_pg
+          sql: >-
+            INSERT INTO autosys_events (job_name, event, status, business_date, command, sent_by, incident_id)
+            VALUES (:job_id, 'FORCE_STARTJOB', NULL, :business_date, 'sendevent -E FORCE_STARTJOB', :approver, :incident_id)
+        - name: run_job
+          kind: sql
+          database: bankops_pg
+          sql: "SELECT simulate_job_run(:job_id, :business_date, :approver)"
+          capture: run_outcome
+      action_type: db_config_update
+      target_env: prod-batch
+      title: "Fix BATCH_TABLE_REGISTRY mapping for {job_id} and re-run (business date {business_date})"
+      diff_template: |-
+        UPSERT bankops.batch_table_registry
+          job_id       = {job_id}
+          target_table = SETTLEMENT_LEDGER_V2
+          schema_name  = PROD_FINANCE
+          enabled      = true
+        then AutoSys: sendevent -E FORCE_STARTJOB -J {job_id}   # business date {business_date}
+      pre_checks:
+        - "BATCH_RUN_AUDIT shows MISSING_TABLE_MAPPING for {job_id} on {business_date}"
+        - "SETTLEMENT_LEDGER_V2 exists in PROD_FINANCE"
+      rollback_plan: "Restore the previous registry row from registry_change_log and put {job_id} ON_HOLD."
+      post_checks:
+        - "AutoSys shows {job_id} SUCCESS"
+        - "BATCH_RUN_AUDIT mapping_status = OK for {business_date}"
+      dry_run: none
+    reverse_duplicate_load:
+      description: >-
+        An upstream file was loaded twice for the business date (same file name and checksum), so control totals
+        are inflated and settlement aborts. Reverse the later copy (its transactions are marked REVERSED, never
+        deleted) and re-run the job.
+      executor: actions
+      approve_label: "Approve data fix"
+      actions:
+        - name: reverse_duplicate_loads
+          kind: sql
+          database: bankops_pg
+          sql: "SELECT reverse_duplicate_loads(:business_date, :approver, :incident_id)"
+          capture: loads_reversed
+        - name: log_autosys_event
+          kind: sql
+          database: bankops_pg
+          sql: >-
+            INSERT INTO autosys_events (job_name, event, status, business_date, command, sent_by, incident_id)
+            VALUES (:job_id, 'FORCE_STARTJOB', NULL, :business_date, 'sendevent -E FORCE_STARTJOB', :approver, :incident_id)
+        - name: run_job
+          kind: sql
+          database: bankops_pg
+          sql: "SELECT simulate_job_run(:job_id, :business_date, :approver)"
+          capture: run_outcome
+      action_type: data_correction
+      target_env: prod-batch
+      title: "Reverse duplicate upstream load for {business_date} and re-run {job_id}"
+      diff_template: |-
+        bankops.reverse_duplicate_loads('{business_date}')
+          for each file loaded more than once: keep the first load, mark later loads + their transactions REVERSED
+        then AutoSys: sendevent -E FORCE_STARTJOB -J {job_id}   # business date {business_date}
+      pre_checks:
+        - "duplicate_file_loads shows the same file loaded twice for {business_date}"
+        - "The first copy's record count matches the upstream manifest"
+      rollback_plan: "Set the reversed load and its transactions back to ACTIVE / POSTED and re-run {job_id}."
+      post_checks:
+        - "AutoSys shows {job_id} SUCCESS"
+        - "duplicate_file_loads and transaction_volume_vs_history pass"
+      dry_run: none
+    close_no_action:
+      description: >-
+        False alarm or self-recovered: the job already succeeded (e.g. an automatic retry passed) or the alert
+        was spurious. Close the incident without any change.
+      executor: close_no_action
+      approve_label: "Confirm close (no change)"
+      action_type: close_incident
+      target_env: none
+      title: "Close {job_id} incident without change"
+      diff_template: "No change. Resolve the ServiceNow incident as a false alarm / self-recovered."
+      pre_checks:
+        - "BATCH_RUN_AUDIT shows {job_id} OK for {business_date}"
+      rollback_plan: "Reopen the ServiceNow incident."
+      post_checks: []
+      dry_run: none
+
+guardrails:
+  require_email_hitl_for_writes: true
+  allowed_write_adapters:
+    - git_pr_and_restart
+    - servicenow_change
+
+eval:
+  # ADK eval sets (adk eval / AgentEvaluator); see backend/eval/README.md
+  evalset_dirs:
+    - "backend/eval/triage"
+    - "backend/eval/war_room"

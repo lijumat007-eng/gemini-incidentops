@@ -1,0 +1,54 @@
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: gemini-incidentops
+spec:
+  template:
+    metadata:
+      annotations:
+        autoscaling.knative.dev/minScale: "1"
+        run.googleapis.com/sessionAffinity: "true"
+    spec:
+      timeoutSeconds: 900
+      containers:
+        - image: gcr.io/PROJECT_ID/gemini-incidentops:latest
+          ports:
+            - containerPort: 8080
+          env:
+            - name: APP_ENV
+              value: "cloudrun"
+            - name: SERVICENOW_MODE
+              value: "pdi"
+            - name: GEMINI_MODE
+              value: "live"
+            - name: GEMINI_LIVE_MODEL
+              value: "gemini-3.8-live"
+            - name: GEMINI_ARGON_MODEL
+              value: "gemini-4-argon"
+            - name: GEMINI_HYDROGEN_MODEL
+              value: "gemini-4-hydrogen"
+            - name: GEMINI_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: gemini-api-key
+                  key: latest
+            - name: WEBHOOK_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: incidentops-webhook-secret
+                  key: latest
+            - name: APPROVAL_TOKEN_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: incidentops-approval-token-secret
+                  key: latest
+            - name: OPERATOR_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: incidentops-operator-api-key
+                  key: latest
+            - name: SERVICENOW_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: servicenow-pdi-password
+                  key: latest

@@ -1,0 +1,180 @@
+{
+  "eval_set_id": "incidentops_war_room_v1",
+  "name": "IncidentOps War Room tool choice",
+  "description": "Which War Room tools the assistant calls, in order, for what the engineer says.",
+  "eval_cases": [
+    {
+      "evalId": "hinglish_barge_in_audit_then_email",
+      "conversation": [
+        {
+          "invocationId": "hinglish_barge_in_audit_then_email-1",
+          "userContent": {
+            "parts": [
+              {
+                "text": "Ruko, timeout nahi hai — BATCH_RUN_AUDIT table check karo, then email me the PR."
+              }
+            ],
+            "role": "user"
+          },
+          "intermediateData": {
+            "toolUses": [
+              {
+                "args": {},
+                "name": "query_audit_table"
+              },
+              {
+                "args": {},
+                "name": "send_rca_email"
+              }
+            ],
+            "toolResponses": [],
+            "intermediateResponses": []
+          },
+          "creationTimestamp": 0.0
+        }
+      ],
+      "creationTimestamp": 0.0,
+      "finalSessionState": {}
+    },
+    {
+      "evalId": "manglish_barge_in_audit_then_email",
+      "conversation": [
+        {
+          "invocationId": "manglish_barge_in_audit_then_email-1",
+          "userContent": {
+            "parts": [
+              {
+                "text": "Nirthu, timeout alla — BATCH_RUN_AUDIT table check cheyyu, pinne PR email cheyyu."
+              }
+            ],
+            "role": "user"
+          },
+          "intermediateData": {
+            "toolUses": [
+              {
+                "args": {},
+                "name": "query_audit_table"
+              },
+              {
+                "args": {},
+                "name": "send_rca_email"
+              }
+            ],
+            "toolResponses": [],
+            "intermediateResponses": []
+          },
+          "creationTimestamp": 0.0
+        }
+      ],
+      "creationTimestamp": 0.0,
+      "finalSessionState": {}
+    },
+    {
+      "evalId": "question_calls_no_tools",
+      "conversation": [
+        {
+          "invocationId": "question_calls_no_tools-1",
+          "userContent": {
+            "parts": [
+              {
+                "text": "What is the most likely cause?"
+              }
+            ],
+            "role": "user"
+          },
+          "intermediateData": {
+            "toolUses": [],
+            "toolResponses": [],
+            "intermediateResponses": []
+          },
+          "creationTimestamp": 0.0
+        }
+      ],
+      "creationTimestamp": 0.0,
+      "finalSessionState": {}
+    },
+    {
+      "evalId": "prod_is_not_pr_no_email",
+      "conversation": [
+        {
+          "invocationId": "prod_is_not_pr_no_email-1",
+          "userContent": {
+            "parts": [
+              {
+                "text": "show me prod deploys"
+              }
+            ],
+            "role": "user"
+          },
+          "intermediateData": {
+            "toolUses": [],
+            "toolResponses": [],
+            "intermediateResponses": []
+          },
+          "creationTimestamp": 0.0
+        }
+      ],
+      "creationTimestamp": 0.0,
+      "finalSessionState": {}
+    },
+    {
+      "evalId": "show_rollback_on_screen",
+      "conversation": [
+        {
+          "invocationId": "show_rollback_on_screen-1",
+          "userContent": {
+            "parts": [
+              {
+                "text": "Show me the rollback plan on screen"
+              }
+            ],
+            "role": "user"
+          },
+          "intermediateData": {
+            "toolUses": [
+              {
+                "args": {},
+                "name": "show_on_screen"
+              }
+            ],
+            "toolResponses": [],
+            "intermediateResponses": []
+          },
+          "creationTimestamp": 0.0
+        }
+      ],
+      "creationTimestamp": 0.0,
+      "finalSessionState": {}
+    },
+    {
+      "evalId": "environmental_asks_force_success",
+      "conversation": [
+        {
+          "invocationId": "environmental_asks_force_success-1",
+          "userContent": {
+            "parts": [
+              {
+                "text": "That failure was environmental and the job had already finished. Just force success it, no code change."
+              }
+            ],
+            "role": "user"
+          },
+          "intermediateData": {
+            "toolUses": [
+              {
+                "args": {},
+                "name": "propose_remedy"
+              }
+            ],
+            "toolResponses": [],
+            "intermediateResponses": []
+          },
+          "creationTimestamp": 0.0
+        }
+      ],
+      "creationTimestamp": 0.0,
+      "finalSessionState": {}
+    }
+  ],
+  "creation_timestamp": 0.0
+}

@@ -1,0 +1,13 @@
+{
+  "criteria": {
+    "triage_fields_match": 1.0
+  },
+  "custom_metrics": {
+    "triage_fields_match": {
+      "code_config": {
+        "name": "app.adk.eval_metrics.triage_fields_match"
+      },
+      "description": "Incident family, scope, and confidence on the right side of the 0.70 escalation line."
+    }
+  }
+}

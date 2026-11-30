@@ -1,0 +1,63 @@
+# How each alert source's payload becomes an IncidentOps incident. Webhooks: POST /webhooks/<source>
+# (header X-Webhook-Secret). Add a source here and it works, no code.
+#
+# Each field takes a path into the payload ("a.b.c"; an exact key such as "cmdb_ci.name" also works), or:
+#   from:    a path, or a list of paths tried in order (first non-empty wins)
+#   regex:   extract from that value (group 1 if the pattern has a group)
+#   map:     translate the value (e.g. priority "1" -> P1)
+#   default: when nothing matched. "today" = today's date.
+# Fields: job_id (required), business_date, service_name, title, description, severity (P1|P2|P3),
+#         project_id (optional: else routed by the project's job_patterns / service_catalog),
+#         external_id (dedupe key), external_number (shown in the UI).
+# The project is resolved from project_id, else the job/service. Incidents are deduped on <source>-<external_id>.
+
+sources:
+  servicenow:
+    # Links the IncidentOps incident to the ServiceNow ticket (updates and resolves it).
+    links_servicenow: true
+    fields:
+      external_id: sys_id
+      external_number: number
+      title: short_description
+      description: {from: [description, short_description]}
+      # No ServiceNow customization needed: the job comes from the built-in Correlation ID (integrations put the
+      # source system's ID there), else the first job-like word (UPPER_SNAKE_CASE) in the text. A custom
+      # u_job_name field is used if you have one. No job found: the ticket still becomes an incident, sent to
+      # a person (UNIDENTIFIED matches no project).
+      job_id: {from: [u_job_name, correlation_id, short_description, description], regex: "\\b([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)\\b", default: UNIDENTIFIED}
+      business_date: {from: [u_business_date, description, short_description], regex: "(\\d{4}-\\d{2}-\\d{2})", default: today}
+      service_name: {from: [cmdb_ci.name, cmdb_ci]}
+      project_id: u_incidentops_project
+      severity: {from: priority, map: {"1": P1, "2": P2, "3": P3, "4": P3, "5": P3}, default: P2}
+    # PDI / any instance IncidentOps can reach but which can't reach IncidentOps: poll for new tickets.
+    poll:
+      enabled: true
+      interval_sec: 30
+      # New tickets for the IncidentOps assignment group. Picked-up tickets move to In Progress, so they
+      # are not picked up again.
+      query: "active=true^state=1^assignment_group.name=IncidentOps Batch SRE^ORDERBYsys_created_on"
+      fields: [sys_id, number, short_description, description, priority, correlation_id, cmdb_ci.name, u_job_name, u_business_date, u_incidentops_project]
+      limit: 5
+
+  autosys:
+    fields:
+      external_id: idempotency_key
+      job_id: job_id
+      business_date: {from: business_date, default: today}
+      service_name: service_name
+      title: {from: [title], default: "AutoSys job failure"}
+      description: {from: [description, title]}
+      severity: {from: severity, default: P2}
+      project_id: project_id
+
+  # Prometheus Alertmanager (one alert per webhook call; labels carry the job). Example of a source added by
+  # config only.
+  alertmanager:
+    fields:
+      external_id: {from: [alerts.0.fingerprint, groupKey]}
+      job_id: {from: [alerts.0.labels.job_id, alerts.0.labels.job, commonLabels.job]}
+      service_name: {from: [alerts.0.labels.service, commonLabels.service]}
+      title: {from: [alerts.0.annotations.summary, commonAnnotations.summary], default: "Alertmanager alert"}
+      description: {from: [alerts.0.annotations.description, commonAnnotations.description, alerts.0.annotations.summary]}
+      severity: {from: [alerts.0.labels.severity, commonLabels.severity], map: {critical: P1, high: P1, warning: P2, info: P3}, default: P2}
+      business_date: {from: alerts.0.startsAt, regex: "(\\d{4}-\\d{2}-\\d{2})", default: today}

@@ -1,0 +1,160 @@
+project_id: analytics-snowflake
+display_name: "Enterprise Analytics DW (Snowflake + Airflow)"
+owner_team: data-platform-sre
+meeting_provider: teams
+stakeholders:
+  - role: data_sre
+    email: data-sre@example.com
+  - role: snowflake_admin
+    email: snowflake-admin@example.com
+service_catalog:
+  - snowflake-etl-service
+  - bigquery-mart-sync
+job_patterns:
+  - "AIRFLOW_DW_*"
+  - "SNOWFLAKE_LOAD_*"
+issue_types:
+  - warehouse_suspended
+  - schema_drift
+  - copy_into_error
+
+databases:
+  - id: snowflake_prod_ro
+    driver: snowflake
+    dsn_env: SNOWFLAKE_ACCOUNT
+    secret_ref: projects/incidentops/secrets/snowflake-ro-creds
+    read_only: true
+    allowed_tables:
+      - ETL_PIPELINE_AUDIT
+      - WAREHOUSE_LOAD_HISTORY
+    schema_glossary:
+      ETL_PIPELINE_AUDIT: "dag_id, run_date, target_table, status, warehouse_name, error_message"
+
+grounding:
+  data_federation:
+    enabled: true
+    sources:
+      - type: bigquery
+        dataset: "ops_telemetry.airflow_runs"
+        acl_scope: "data-sre-readers"
+  rag:
+    enabled: true
+    datastore_id: "ds-analytics-dw-runbooks"
+    top_k: 3
+  mcp_servers:
+    - name: snowflake-mcp
+      transport: stdio
+      command: "uvx snowflake-mcp --read-only"
+      enabled: false
+
+remediation:
+  audit_table: ETL_PIPELINE_AUDIT
+  audit_query: "SELECT * FROM ETL_PIPELINE_AUDIT WHERE dag_id = ? ORDER BY run_date DESC"
+  audit_params: [job_id]
+  audit_agent: snowflake-wh-agent
+  infra_agent: snowflake-wh-agent
+  scheduler: airflow
+  default_remedy: code_fix_pr
+  # code_fix_pr is the `proposal` below; the other remedies are in `remedies`.
+  proposal:
+    description: "Warehouse capacity or configuration is the cause; change it with a Terraform PR."
+    executor: git_pr_and_change
+    action_type: git_pr_and_restart
+    target_env: prod-snowflake
+    title: "Scale {job_id} multi-cluster warehouse & isolate BI workload"
+    diff_template: |-
+      --- a/terraform/snowflake_warehouses.tf
+      +++ b/terraform/snowflake_warehouses.tf
+      - max_cluster_count = 1 # {job_id}
+      + max_cluster_count = 3
+      + scaling_policy    = "STANDARD"
+    pre_checks:
+      - "WAREHOUSE_LOAD_HISTORY confirms queued_overload_time > 0"
+      - "ServiceNow ticket in In Progress state"
+    rollback_plan: "Revert max_cluster_count back to 1 via Terraform PR."
+    post_checks:
+      - "Verify queued_overload_time drops to 0"
+      - "Confirm BI dashboard p95 < 5s"
+    dry_run: terraform_diff
+  remedies:
+    force_success:
+      description: >-
+        The DAG's load actually completed but Airflow marked the task failed because of an environmental issue
+        (worker restart, network blip). Mark it success so downstream tasks continue. Only valid when
+        ETL_PIPELINE_AUDIT shows the run completed cleanly.
+      executor: actions
+      approve_label: "Approve mark success"
+      actions:
+        # Airflow stable REST API. Runs only when SCHEDULER_MODE is live and the Airflow host is listed in
+        # ACTIONS_ALLOWED_HOSTS; AIRFLOW_URL / AIRFLOW_TOKEN come from the environment, never from this file.
+        - name: mark_dag_run_success
+          kind: http
+          method: PATCH
+          url: "{env:AIRFLOW_URL}/api/v1/dags/{job_id}/dagRuns/scheduled__{business_date}T00:00:00+00:00"
+          headers:
+            Authorization: "Bearer {env:AIRFLOW_TOKEN}"
+          json:
+            state: success
+      direct_when_confident: true
+      action_type: scheduler_mark_success
+      target_env: prod-snowflake
+      title: "Mark {job_id} success (run date {business_date})"
+      diff_template: "Airflow: airflow tasks mark-success style state change for DAG {job_id}, run date {business_date}"
+      pre_checks:
+        - "ETL_PIPELINE_AUDIT shows {job_id} completed with no error code"
+      rollback_plan: "Clear the DAG run for {job_id} so it re-executes."
+      post_checks:
+        - "Downstream DAGs of {job_id} start and complete"
+      dry_run: scheduler_precheck
+    rerun_job:
+      description: >-
+        The DAG failed because of a transient environmental issue (worker or network) and the environment has
+        recovered. Clear and re-run the DAG run; no warehouse change is needed.
+      executor: actions
+      approve_label: "Approve re-run"
+      actions:
+        - name: clear_failed_tasks
+          kind: http
+          method: POST
+          url: "{env:AIRFLOW_URL}/api/v1/dags/{job_id}/clearTaskInstances"
+          headers:
+            Authorization: "Bearer {env:AIRFLOW_TOKEN}"
+          json:
+            dry_run: false
+            only_failed: true
+            start_date: "{business_date}T00:00:00Z"
+            end_date: "{business_date}T23:59:59Z"
+      direct_when_confident: true
+      action_type: scheduler_rerun
+      target_env: prod-snowflake
+      title: "Re-run DAG {job_id} (run date {business_date})"
+      diff_template: "Airflow: airflow dags clear {job_id}   # run date {business_date}"
+      pre_checks:
+        - "Airflow workers and Snowflake connectivity healthy"
+      rollback_plan: "Mark the re-run failed and pause the DAG."
+      post_checks:
+        - "ETL_PIPELINE_AUDIT shows {job_id} SUCCESS"
+      dry_run: none
+    close_no_action:
+      description: "False alarm or self-recovered (a retry already succeeded). Close without any change."
+      executor: close_no_action
+      approve_label: "Confirm close (no change)"
+      action_type: close_incident
+      target_env: none
+      title: "Close {job_id} incident without change"
+      diff_template: "No change. Resolve the ServiceNow incident as a false alarm / self-recovered."
+      pre_checks: []
+      rollback_plan: "Reopen the ServiceNow incident."
+      post_checks: []
+      dry_run: none
+
+guardrails:
+  require_email_hitl_for_writes: true
+  allowed_write_adapters:
+    - git_pr_and_restart
+
+eval:
+  # ADK eval sets (adk eval / AgentEvaluator); see backend/eval/README.md
+  evalset_dirs:
+    - "backend/eval/triage"
+    - "backend/eval/war_room"

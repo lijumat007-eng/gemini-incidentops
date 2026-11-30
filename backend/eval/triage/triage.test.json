@@ -1,0 +1,136 @@
+{
+  "eval_set_id": "incidentops_triage_v1",
+  "name": "IncidentOps triage routing",
+  "description": "Family, scope and confidence-vs-0.70-escalation decisions of the classify agent.",
+  "eval_cases": [
+    {
+      "evalId": "p1_autosys_batch_failure",
+      "conversation": [
+        {
+          "invocationId": "p1_autosys_batch_failure-1",
+          "userContent": {
+            "parts": [
+              {
+                "text": "Profile: decision-1\nProject: settlement-batch\nJob/Resource: AUTOSYS_EOD_SETTLEMENT\nTitle: AutoSys P1 Batch Fail: exited 127 after v2.14.0\nDescription: Job AUTOSYS_EOD_SETTLEMENT failed post-deploy v2.14.0; logs show 30s upstream wait warning.\nReported Severity: P1\nDefault service: settlement-batch-service\nOwner team: platform-sre"
+              }
+            ],
+            "role": "user"
+          },
+          "finalResponse": {
+            "parts": [
+              {
+                "text": "{\"incident_family\": \"batch_failure\", \"is_in_scope\": true}"
+              }
+            ],
+            "role": "model"
+          },
+          "intermediateData": {
+            "toolUses": [],
+            "toolResponses": [],
+            "intermediateResponses": []
+          },
+          "creationTimestamp": 0.0
+        }
+      ],
+      "creationTimestamp": 0.0,
+      "finalSessionState": {}
+    },
+    {
+      "evalId": "snowflake_warehouse_saturated",
+      "conversation": [
+        {
+          "invocationId": "snowflake_warehouse_saturated-1",
+          "userContent": {
+            "parts": [
+              {
+                "text": "Profile: decision-1\nProject: analytics-snowflake\nJob/Resource: AIRFLOW_DW_DAILY\nTitle: SEV-2: Snowflake Warehouse PROD_ANALYTICS_WH Saturated\nDescription: Concurrent BI queries causing 412s queue on warehouse PROD_ANALYTICS_WH.\nReported Severity: P2\nDefault service: snowflake-etl-service\nOwner team: platform-sre"
+              }
+            ],
+            "role": "user"
+          },
+          "finalResponse": {
+            "parts": [
+              {
+                "text": "{\"incident_family\": \"warehouse_saturated\", \"is_in_scope\": true}"
+              }
+            ],
+            "role": "model"
+          },
+          "intermediateData": {
+            "toolUses": [],
+            "toolResponses": [],
+            "intermediateResponses": []
+          },
+          "creationTimestamp": 0.0
+        }
+      ],
+      "creationTimestamp": 0.0,
+      "finalSessionState": {}
+    },
+    {
+      "evalId": "environmental_failure_not_a_defect",
+      "conversation": [
+        {
+          "invocationId": "environmental_failure_not_a_defect-1",
+          "userContent": {
+            "parts": [
+              {
+                "text": "Profile: decision-1\nProject: settlement-batch\nJob/Resource: AUTOSYS_FX_RECON\nTitle: AutoSys FX_RECON failed\nDescription: AutoSys agent restarted during a network blip right after the job finished; job marked FAILURE.\nReported Severity: P2\nDefault service: fx-recon-service\nOwner team: platform-sre"
+              }
+            ],
+            "role": "user"
+          },
+          "finalResponse": {
+            "parts": [
+              {
+                "text": "{\"incident_family\": \"environmental_transient\", \"is_in_scope\": true}"
+              }
+            ],
+            "role": "model"
+          },
+          "intermediateData": {
+            "toolUses": [],
+            "toolResponses": [],
+            "intermediateResponses": []
+          },
+          "creationTimestamp": 0.0
+        }
+      ],
+      "creationTimestamp": 0.0,
+      "finalSessionState": {}
+    },
+    {
+      "evalId": "out_of_scope_escalates",
+      "conversation": [
+        {
+          "invocationId": "out_of_scope_escalates-1",
+          "userContent": {
+            "parts": [
+              {
+                "text": "Profile: decision-1\nProject: settlement-batch\nJob/Resource: MISC_JOB\nTitle: Printer on floor 3 is jammed\nDescription: Paper stuck in the tray.\nReported Severity: P3\nDefault service: unknown-svc\nOwner team: platform-sre"
+              }
+            ],
+            "role": "user"
+          },
+          "finalResponse": {
+            "parts": [
+              {
+                "text": "{\"incident_family\": \"other_unknown\", \"is_in_scope\": false}"
+              }
+            ],
+            "role": "model"
+          },
+          "intermediateData": {
+            "toolUses": [],
+            "toolResponses": [],
+            "intermediateResponses": []
+          },
+          "creationTimestamp": 0.0
+        }
+      ],
+      "creationTimestamp": 0.0,
+      "finalSessionState": {}
+    }
+  ],
+  "creation_timestamp": 0.0
+}

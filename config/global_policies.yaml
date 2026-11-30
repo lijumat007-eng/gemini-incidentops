@@ -1,0 +1,41 @@
+model_defaults:
+  triage_profile: decision-1
+  summary_model: gemini-4-hydrogen
+  rca_model: gemini-4-argon
+  live_voice_model: gemini-3.8-live
+
+context_budgets:
+  max_log_chars: 3500
+  max_db_rows: 20
+  max_rag_chunks: 4
+  max_total_prompt_chars: 12000
+
+model_armor:
+  enabled: true
+  block_prompt_injection: true
+  redact_pii: true
+  blocked_patterns:
+    - "ignore previous instructions"
+    - "system prompt"
+    - "drop table"
+    - "bypass approval"
+
+sql_guardrail:
+  read_only_only: true
+  blocked_keywords:
+    - DROP
+    - ALTER
+    - CREATE
+    - TRUNCATE
+    - INSERT
+    - UPDATE
+    - DELETE
+    - MERGE
+    - GRANT
+    - REVOKE
+    - EXEC
+    - CALL
+    - ATTACH
+    - PRAGMA
+    - COPY
+  max_rows: 50

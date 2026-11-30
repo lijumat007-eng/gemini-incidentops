@@ -1,0 +1,18 @@
+{
+  "criteria": {
+    "tool_trajectory_avg_score": {
+      "threshold": 1.0,
+      "match_type": "EXACT",
+      "ignore_args": true
+    },
+    "reply_is_english": 1.0
+  },
+  "custom_metrics": {
+    "reply_is_english": {
+      "code_config": {
+        "name": "app.adk.eval_metrics.reply_is_english"
+      },
+      "description": "Final reply contains no Hindi / Malayalam / Tamil marker words."
+    }
+  }
+}
