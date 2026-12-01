@@ -177,8 +177,10 @@ class EmailAndPRAdapter:
                 data = resp.json()
                 return {"pr_number": f"#{data['number']}", "pr_url": data["html_url"]}
 
+        # GIT_PR_MODE=mock: no repository is touched. Say so, rather than pointing at a made-up GitHub URL.
         pr_num = f"#{uuid.uuid4().int % 900 + 100}"
         return {
             "pr_number": pr_num,
-            "pr_url": f"https://github.com/incidentops-demo/settlement-batch/pull/{pr_num.lstrip('#')}",
+            "pr_url": f"mock://pull-request/{incident.id}/{pr_num.lstrip('#')}",
+            "simulated": "true",
         }

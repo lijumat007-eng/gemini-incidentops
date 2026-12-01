@@ -84,6 +84,8 @@ class VoiceWarRoomBridge:
             + "Address people by name when you know who spoke. If people are talking to each other and not to you, "
             "stay quiet. You may receive frames of a participant's shared screen as video; when asked about it, "
             "describe what you actually see (error text, job names, timestamps) and relate it to the evidence. "
+            "If the incident clearly belongs to another team or project, call `propose_reassignment`; a person "
+            "approves it. "
             "When you call `show_on_screen`, the result tells you what is now on everyone's screen: walk the room "
             "through it briefly. Messages starting with [ROOM UPDATE] are system notes: announce them briefly. "
             + (
@@ -345,6 +347,7 @@ class VoiceWarRoomBridge:
 NARRATED_ACTIONS = {
     "audit_table_checked", "rca_email_sent", "proposal_blocked", "pr_approved", "email_pr_rejected",
     "resolved_and_card_drafted", "remedy_changed", "direct_to_approval", "stage_failed",
+    "reassignment_suggested", "reassigned", "ticket_closed_in_servicenow", "ticket_reassigned_in_servicenow",
 }
 
 
@@ -375,6 +378,16 @@ def narrate_event(action: str, actor: str, details: dict) -> str | None:
         return f"{who} switched the remedy to {_pretty(d.get('to', ''))}."
     if action == "direct_to_approval":
         return f"The diagnosis was clear, so the {_pretty(d.get('remedy', ''))} proposal went straight to approval."
+    if action == "reassignment_suggested":
+        target = d.get("to_project") or d.get("to_group") or "another team"
+        return f"Suggested moving this incident to {target}: {d.get('reason') or 'no reason given'}. It needs approval."
+    if action == "reassigned":
+        target = " and ".join(x for x in (d.get("to_project"), d.get("to_group")) if x) or "another team"
+        return f"{who} reassigned this incident to {target}. This War Room is closing."
+    if action == "ticket_closed_in_servicenow":
+        return f"The ticket was marked {d.get('state', 'closed')} in ServiceNow, so IncidentOps stopped working on it."
+    if action == "ticket_reassigned_in_servicenow":
+        return f"The ticket was reassigned to {d.get('to_group')} in ServiceNow, so IncidentOps handed it off."
     if action == "stage_failed":
         return f"A workflow step failed: {d.get('error', 'unknown error')}."
     return None

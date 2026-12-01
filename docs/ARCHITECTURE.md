@@ -123,6 +123,12 @@ No project-specific logic is hardcoded into the core orchestrator. New projects 
   - **Endpoint:** one webhook, `/webhooks/{source}`. Incidents are deduped on `<source>-<external id>`, and ServiceNow tickets are linked, not duplicated.
   - **Polling:** `servicenow_poller.py` polls an instance that can't call back (PDI) with the configured encoded query.
   - **Resolving:** sends `close_code` / `close_notes`.
+- **Reassignment and two-way ServiceNow sync** (`incident_graph.py`: `reassign`, `propose_reassignment`, `decide_reassignment`, `sync_from_servicenow`):
+  - **Who decides:** a person reassigns directly, or approves a suggestion from the routing agent (for unclaimed incidents) or from the War Room tool `propose_reassignment`.
+  - **To another project:** this incident closes as `REASSIGNED` and a new linked one starts under that project.
+  - **To another ServiceNow group:** the ticket's group is changed, with a work note.
+  - **Sync each poll:** linked tickets are read back. Resolved, closed or cancelled there → `CLOSED_EXTERNALLY`; moved to another group → `REASSIGNED`. Milestone work notes go back to the ticket.
+  - **Incident families** come from `global_policies.yaml` plus each project's `incident_families`.
 - `backend/app/tools/action_runner.py` (`ActionRunner`): **declarative fix actions**. What approving a remedy does is written in the project YAML (`executor: actions`), not in code:
   - **`sql`:** runs on the database's fix login, with bound `:name` values. All SQL steps of one fix commit together, or roll back together.
   - **`http`:** URL-encoded values; secrets from `{env:NAME}`; only hosts in `ACTIONS_ALLOWED_HOSTS`.

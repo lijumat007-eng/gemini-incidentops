@@ -32,6 +32,7 @@ from app.models import (
     IncidentStatus,
     InvalidStateError,
     LearningCard,
+    ReassignmentProposal,
     RemediationFailedError,
     SharedCanvasState,
     TriageResult,
@@ -61,7 +62,12 @@ UNASSIGNED_PROJECT = "unassigned"
 
 # States in which the incident is finished or being changed in production; no further conversation-driven
 # transitions are allowed from these.
-_TERMINAL_OR_EXECUTING = {IncidentStatus.EXECUTING, IncidentStatus.VERIFIED_RESOLVED}
+_TERMINAL_OR_EXECUTING = {
+    IncidentStatus.EXECUTING, IncidentStatus.VERIFIED_RESOLVED, IncidentStatus.REASSIGNED,
+    IncidentStatus.CLOSED_EXTERNALLY,
+}
+# ServiceNow states that mean someone else finished the ticket (6 Resolved, 7 Closed, 8 Canceled).
+_SN_FINISHED = {"6": "Resolved", "7": "Closed", "8": "Canceled"}
 
 # A proposal that is still "open": waiting for approval, or blocked by a failed pre-check. Either can be
 # replaced by another remedy or sent back to the War Room.
@@ -439,6 +445,7 @@ class IncidentWorkflowGraph:
                 project_id=incident.project_id,
                 default_service=incident.service_name,
                 owner_team=project_cfg.owner_team,
+                families=self.registry.incident_families(project_cfg),
             )
         incident.triage = triage
         await self._audit(incident.id, "02_CLASSIFY", "decisions-api", "classified", triage.model_dump())
@@ -446,6 +453,8 @@ class IncidentWorkflowGraph:
         if not triage.is_in_scope or triage.confidence < 0.70:
             incident.status = IncidentStatus.ESCALATED
             incident.current_stage = "02_ESCALATED_HUMAN"
+            if project_cfg is None:
+                await self._suggest_project(incident)
             await self._save(incident)
             await self._audit(
                 incident.id, "02_CLASSIFY", "decisions-api", "escalated_to_human",
@@ -964,6 +973,12 @@ class IncidentWorkflowGraph:
                 "proposal": updated.action_proposal.title if updated.action_proposal else "",
                 "pre_check": updated.action_proposal.sandbox_dry_run_summary if updated.action_proposal else "",
             }
+        if name == "propose_reassignment":
+            updated = await self.propose_reassignment(
+                incident_id, str(args.get("project_id") or "") or None, str(args.get("assignment_group") or ""),
+                str(args.get("reason", "")), actor="gemini-3.8-live",
+            )
+            return updated, {"status": "suggested", "needs": "A person must approve it on the incident page."}
         if name == "query_data":
             return await self.query_data(incident_id, str(args.get("sql", "")), str(args.get("reason", "")))
         if name == "send_rca_email":
@@ -1018,6 +1033,178 @@ class IncidentWorkflowGraph:
                 "columns": list(rows[0].keys()) if rows else [], "rows": rows[:20],
             },
         )
+
+    # ------------------------------------------------------------------ reassignment (HITL)
+
+    async def _suggest_project(self, incident: IncidentRecord) -> None:
+        """Nobody claimed it: ask the routing agent which project owns it. Stored as a suggestion for a person."""
+        choice = await self.gemini.suggest_project(
+            incident.job_id, incident.title, incident.description, self.registry.list_projects()
+        )
+        if not choice.project_id:
+            return
+        incident.reassignment = ReassignmentProposal(
+            project_id=choice.project_id, reason=choice.rationale, suggested_by="routing-agent",
+            confidence=choice.confidence,
+        )
+        await self._audit(incident.id, "02_CLASSIFY", "routing-agent", "reassignment_suggested",
+                          {"to_project": choice.project_id, "reason": choice.rationale[:300]})
+
+    def _check_reassignment_target(self, incident: IncidentRecord, project_id: str | None, group: str) -> None:
+        if incident.status in _TERMINAL_OR_EXECUTING:
+            raise InvalidStateError(f"Incident is {incident.status.value}; it can't be reassigned")
+        if project_id and self.registry.get_project(project_id) is None:
+            raise ValueError(f"Unknown project '{project_id}'")
+        if not project_id and not group:
+            raise ValueError("Give a project, an assignment group, or both")
+        if project_id == incident.project_id and not group:
+            raise ValueError(f"The incident already belongs to '{project_id}'")
+
+    async def propose_reassignment(
+        self, incident_id: str, project_id: str | None, group: str, reason: str, actor: str
+    ) -> IncidentRecord:
+        """An agent (or anyone) suggests moving the incident; nothing changes until a person approves."""
+        async with self._locks[incident_id]:
+            incident = self.store.get_incident(incident_id)
+            if not incident:
+                raise ValueError(f"Incident {incident_id} not found")
+            self._check_reassignment_target(incident, project_id, group)
+            reason, _ = self._screen_text(reason or "", "reassignment reason")
+            incident.reassignment = ReassignmentProposal(
+                project_id=project_id or None, assignment_group=group, reason=reason, suggested_by=actor,
+            )
+            await self._save(incident)
+            await self._audit(incident.id, incident.current_stage, actor, "reassignment_suggested",
+                              {"to_project": project_id, "to_group": group, "reason": reason[:300]})
+            return incident
+
+    async def decide_reassignment(self, incident_id: str, approve: bool, approver: str) -> IncidentRecord:
+        """A person approves or rejects the pending suggestion."""
+        incident = self.store.get_incident(incident_id)
+        if not incident or not incident.reassignment or incident.reassignment.status != "PENDING":
+            raise InvalidStateError("There is no pending reassignment to decide")
+        if not approve:
+            async with self._locks[incident_id]:
+                incident = self.store.get_incident(incident_id)
+                incident.reassignment.status = "REJECTED"
+                incident.reassignment.decided_by = approver
+                incident.reassignment.decided_at = utc_now()
+                await self._save(incident)
+                await self._audit(incident.id, incident.current_stage, approver, "reassignment_rejected", {})
+                return incident
+        r = incident.reassignment
+        return await self.reassign(incident_id, r.project_id, r.assignment_group, r.reason, approver,
+                                   suggested_by=r.suggested_by)
+
+    async def reassign(
+        self, incident_id: str, project_id: str | None, group: str, reason: str, actor: str, suggested_by: str = "",
+    ) -> IncidentRecord:
+        """Move the incident (a person's decision). Another ServiceNow group: the ticket is handed over there with a
+        work note. Another project: this incident closes as REASSIGNED and a new one starts under that project,
+        linked to the same ticket, so it is analysed with that project's own data, checks and remedies.
+        Returns the incident that now owns the work (the new one, or this one when handed off)."""
+        async with self._locks[incident_id]:
+            incident = self.store.get_incident(incident_id)
+            if not incident:
+                raise ValueError(f"Incident {incident_id} not found")
+            self._check_reassignment_target(incident, project_id, group)
+            reason, _ = self._screen_text(reason or "", "reassignment reason")
+            if group and incident.servicenow_sys_id:
+                await self.servicenow.set_assignment_group(
+                    incident.servicenow_sys_id, group,
+                    f"IncidentOps: reassigned to {group} (approved by {actor}). {reason}".strip(),
+                )
+            if incident.email_approval and incident.email_approval.status in _OPEN_PROPOSAL:
+                incident.email_approval.status = "SUPERSEDED"  # its approval link stops working
+            incident.reassignment = ReassignmentProposal(
+                project_id=project_id or None, assignment_group=group, reason=reason,
+                suggested_by=suggested_by or actor, status="APPROVED", decided_by=actor, decided_at=utc_now(),
+            )
+            incident.status = IncidentStatus.REASSIGNED
+            incident.pending_interrupt = None
+            await self._save(incident)
+            await self._audit(incident.id, incident.current_stage, actor, "reassigned",
+                              {"to_project": project_id, "to_group": group, "reason": reason[:300]})
+            old = incident
+        if not project_id or project_id == old.project_id:
+            return old
+        n = sum(1 for i in self.store.list_incidents() if i.idempotency_key.startswith(f"{old.idempotency_key}#r")) + 1
+        new = await self.start_incident(
+            idempotency_key=f"{old.idempotency_key}#r{n}",
+            job_id=old.job_id, business_date=old.business_date, service_name=old.service_name,
+            title=old.title, description=old.description, severity=old.severity,
+            existing_sn_number=old.servicenow_number, existing_sn_sys_id=old.servicenow_sys_id,
+            preferred_project_id=project_id, source_system=old.source_system,
+        )
+        async with self._locks[old.id]:
+            old = self.store.get_incident(old.id)
+            old.reassigned_to = new.id
+            await self._save(old)
+        async with self._locks[new.id]:
+            new = self.store.get_incident(new.id)
+            new.reassigned_from = old.id
+            await self._save(new)
+        return new
+
+    # ------------------------------------------------------------------ ServiceNow -> IncidentOps
+
+    async def sync_from_servicenow(self, owner_group: str = "") -> list[dict[str, Any]]:
+        """Apply what people did on linked tickets in ServiceNow: resolved/closed/cancelled there, or reassigned to
+        a group other than IncidentOps's. Returns the changes made."""
+        open_linked = [
+            i for i in self.store.list_incidents()
+            if i.servicenow_sys_id and i.status not in _TERMINAL_OR_EXECUTING and i.source_system == "servicenow"
+        ]
+        if not open_linked:
+            return []
+        tickets = {t["sys_id"]: t for t in await self.servicenow.get_tickets([i.servicenow_sys_id for i in open_linked])}
+        changes = []
+        for inc in open_linked:
+            t = tickets.get(inc.servicenow_sys_id)
+            if not t:
+                continue
+            state = str(t.get("state", ""))
+            group = t.get("assignment_group.name") or ""
+            if state in _SN_FINISHED:
+                changes.append(await self._ticket_finished(inc.id, _SN_FINISHED[state], t))
+            elif owner_group and group and group != owner_group:
+                changes.append(await self._ticket_handed_off(inc.id, group, t))
+        return [c for c in changes if c]
+
+    async def _ticket_finished(self, incident_id: str, state_label: str, ticket: dict[str, Any]) -> dict[str, Any] | None:
+        async with self._locks[incident_id]:
+            incident = self.store.get_incident(incident_id)
+            if not incident or incident.status in _TERMINAL_OR_EXECUTING:
+                return None
+            if incident.email_approval and incident.email_approval.status in _OPEN_PROPOSAL:
+                incident.email_approval.status = "SUPERSEDED"
+            incident.status = IncidentStatus.CLOSED_EXTERNALLY
+            incident.pending_interrupt = None
+            incident.last_error = None
+            await self._save(incident)
+            by = ticket.get("sys_updated_by") or "someone"
+            await self._audit(incident.id, incident.current_stage, f"servicenow:{by}", "ticket_closed_in_servicenow",
+                              {"state": state_label, "close_code": ticket.get("close_code") or "",
+                               "close_notes": (ticket.get("close_notes") or "")[:300]})
+            return {"incident_id": incident.id, "ticket": ticket.get("number"), "change": state_label}
+
+    async def _ticket_handed_off(self, incident_id: str, group: str, ticket: dict[str, Any]) -> dict[str, Any] | None:
+        async with self._locks[incident_id]:
+            incident = self.store.get_incident(incident_id)
+            if not incident or incident.status in _TERMINAL_OR_EXECUTING:
+                return None
+            if incident.email_approval and incident.email_approval.status in _OPEN_PROPOSAL:
+                incident.email_approval.status = "SUPERSEDED"
+            incident.status = IncidentStatus.REASSIGNED
+            incident.reassignment = ReassignmentProposal(
+                assignment_group=group, reason="Reassigned in ServiceNow", suggested_by="servicenow",
+                status="APPROVED", decided_by=ticket.get("sys_updated_by") or "servicenow", decided_at=utc_now(),
+            )
+            incident.pending_interrupt = None
+            await self._save(incident)
+            await self._audit(incident.id, incident.current_stage, f"servicenow:{ticket.get('sys_updated_by') or '?'}",
+                              "ticket_reassigned_in_servicenow", {"to_group": group})
+            return {"incident_id": incident.id, "ticket": ticket.get("number"), "change": f"reassigned to {group}"}
 
     async def run_live_tool_audit(self, incident_id: str) -> tuple[IncidentRecord, list[dict[str, Any]]]:
         """Execute guarded read-only audit check from a native Gemini Live tool call."""
@@ -1187,9 +1374,8 @@ class IncidentWorkflowGraph:
 
         if template.dry_run == "yaml_registry":
             dry_ok, dry_msg = self.sandbox_dry_run.validate_registry_patch(
-                incident.job_id,
-                target_table=template.dry_run_params.get("target_table", "SETTLEMENT_LEDGER_V2"),
-                schema=template.dry_run_params.get("schema", "PROD_FINANCE"),
+                incident.job_id, template.dry_run_params,
+                registry_file=str(template.dry_run_params.get("registry_file", "registry.yaml")),
             )
         elif template.dry_run == "terraform_diff":
             dry_ok, dry_msg = self.sandbox_dry_run.validate_terraform_diff(render(template.diff_template))
@@ -1380,7 +1566,11 @@ class IncidentWorkflowGraph:
                 )
                 execution = ExecutionResult(
                     remedy=proposal.remedy,
-                    action_summary=f"Git PR {pr_res['pr_number']} and change {chg_res['number']} created.",
+                    action_summary=(
+                        f"Git PR {pr_res['pr_number']}"
+                        + (" (simulated: GIT_PR_MODE=mock, no repository changed)" if pr_res.get("simulated") else "")
+                        + f" and change {chg_res['number']} created."
+                    ),
                     pr_number=pr_res["pr_number"],
                     pr_url=pr_res["pr_url"],
                     servicenow_change_number=chg_res["number"],

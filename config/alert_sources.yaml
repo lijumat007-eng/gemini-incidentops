@@ -15,6 +15,9 @@ sources:
   servicenow:
     # Links the IncidentOps incident to the ServiceNow ticket (updates and resolves it).
     links_servicenow: true
+    # The assignment group IncidentOps works for. Two-way sync: a linked ticket moved to another group in
+    # ServiceNow is handed off; one resolved/closed/cancelled there stops IncidentOps working on it.
+    owner_group: "IncidentOps Batch SRE"
     fields:
       external_id: sys_id
       external_number: number

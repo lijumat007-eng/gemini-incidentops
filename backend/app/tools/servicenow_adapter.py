@@ -81,6 +81,57 @@ class ServiceNowAdapter:
             resp.raise_for_status()
             return resp.json().get("result", [])
 
+    async def get_tickets(self, sys_ids: list[str]) -> list[dict[str, Any]]:
+        """Current state of linked tickets (PDI mode): state, assignment group, resolution, who updated them."""
+        if not self.is_pdi or not sys_ids:
+            return []
+        url = f"{self.settings.servicenow_instance_url.rstrip('/')}/api/now/table/incident"
+        params = {
+            "sysparm_query": "sys_idIN" + ",".join(sys_ids),
+            "sysparm_fields": "sys_id,number,state,assignment_group.name,close_code,close_notes,sys_updated_by",
+            "sysparm_limit": str(len(sys_ids)),
+            "sysparm_exclude_reference_link": "true",
+        }
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.get(url, params=params, auth=self._auth(), headers={"Accept": "application/json"})
+            resp.raise_for_status()
+            return resp.json().get("result", [])
+
+    async def set_assignment_group(self, sys_id: str, group_name: str, work_note: str) -> dict[str, Any]:
+        """Hand the ticket to another assignment group (by name), with a work note saying why."""
+        if self.is_pdi:
+            base = self.settings.servicenow_instance_url.rstrip("/")
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                resp = await client.get(f"{base}/api/now/table/sys_user_group",
+                                        params={"sysparm_query": f"name={group_name}", "sysparm_fields": "sys_id",
+                                                "sysparm_limit": "1"},
+                                        auth=self._auth(), headers={"Accept": "application/json"})
+                resp.raise_for_status()
+                found = resp.json().get("result", [])
+                if not found:
+                    raise ValueError(f"ServiceNow has no assignment group named '{group_name}'")
+                resp = await client.patch(f"{base}/api/now/table/incident/{sys_id}",
+                                          json={"assignment_group": found[0]["sys_id"], "work_notes": work_note},
+                                          auth=self._auth(), headers={"Accept": "application/json"})
+                resp.raise_for_status()
+                return {"sys_id": sys_id, "assignment_group": group_name, "mode": "pdi"}
+        return await self.update_incident_state(sys_id, state="2", work_note=f"{work_note} [Assignment group: {group_name}]")
+
+    async def add_work_note(self, sys_id: str, work_note: str) -> None:
+        """A work note on the ticket, without changing its state."""
+        if self.is_pdi:
+            url = f"{self.settings.servicenow_instance_url.rstrip('/')}/api/now/table/incident/{sys_id}"
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                resp = await client.patch(url, json={"work_notes": work_note}, auth=self._auth(),
+                                          headers={"Accept": "application/json"})
+                resp.raise_for_status()
+            return
+        with self.store._connect() as conn:
+            row = conn.execute("SELECT work_notes FROM mock_servicenow_incidents WHERE sys_id = ?", (sys_id,)).fetchone()
+            if row is not None:
+                conn.execute("UPDATE mock_servicenow_incidents SET work_notes = ? WHERE sys_id = ?",
+                             (f"{row['work_notes']}\n[{utc_now()}] {work_note}".strip(), sys_id))
+
     async def update_incident_state(
         self, sys_id: str, state: str, work_note: str, close_code: str = "", close_notes: str = "",
     ) -> dict[str, Any]:

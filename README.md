@@ -59,6 +59,13 @@ With `EMAIL_MODE=mock` (the default) nothing is sent. The RCA email, including i
 - **While working:** the ticket moves to In Progress and gets work notes.
 - **When resolved:** it gets ServiceNow's required resolution code and notes. The code is configurable per remedy (`close_code`).
 - **Routing:** an incident goes to the project whose `job_patterns` match its job, else whose `service_catalog` has its service, else whose `routing_keywords` appear in its text. If no project claims it, it goes to a person as **unassigned**. It's never handed to another project's databases and fixes.
+- **Two-way sync:** each poll also reads back the tickets IncidentOps is working on. A ticket resolved, closed or cancelled in ServiceNow, or moved to another assignment group, stops the matching incident (**Closed in ServiceNow** / **Reassigned**).
+- **Work notes:** IncidentOps writes them to the ticket at each milestone (diagnosis, proposal sent, blocked, rejected, escalated).
+- **Reassigning (always a person's decision):**
+  - **The Reassign… button** moves an incident to another project or another ServiceNow group. Moving it to another project closes this incident and starts a new one under that project, still linked to the same ticket.
+  - **Unassigned incidents:** the routing agent suggests an owning project.
+  - **In the War Room,** the assistant can suggest a reassignment with `propose_reassignment`.
+  - **Approval:** agent suggestions only take effect once someone clicks **Approve reassignment**.
 - **Setting up your PDI:** [docs/SERVICENOW_PDI_SETUP.md](docs/SERVICENOW_PDI_SETUP.md) walks through it. No tables or custom fields are needed.
 
 ### Watch the agents interact (ADK dev UI)

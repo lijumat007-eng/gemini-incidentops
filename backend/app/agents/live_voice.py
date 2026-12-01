@@ -148,7 +148,19 @@ def war_room_tools(on_tool_call: ToolHandler | None, label: str = "war-room") ->
         """
         return await handler("query_data", {"sql": sql, "reason": reason})
 
-    return [query_audit_table, show_on_screen, send_rca_email, propose_remedy, query_data]
+    async def propose_reassignment(reason: str, project_id: str = "", assignment_group: str = "") -> dict:
+        """Suggest moving this incident to another project (a project id from your instructions) and/or another
+        ServiceNow assignment group, when it isn't this team's to fix. Nothing moves until a person approves.
+
+        Args:
+            reason: Why it belongs elsewhere, in one sentence.
+            project_id: The project that should own it, if it's one of the configured projects.
+            assignment_group: The ServiceNow assignment group to hand the ticket to, if another team.
+        """
+        return await handler("propose_reassignment",
+                             {"reason": reason, "project_id": project_id, "assignment_group": assignment_group})
+
+    return [query_audit_table, show_on_screen, send_rca_email, propose_remedy, query_data, propose_reassignment]
 
 
 def build_war_room_agent(

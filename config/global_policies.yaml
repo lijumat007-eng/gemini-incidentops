@@ -4,6 +4,21 @@ model_defaults:
   rca_model: gemini-4-argon
   live_voice_model: gemini-3.8-live
 
+# Kinds of incident the triage agent may choose (projects add their own in their YAML).
+incident_families:
+  - name: batch_failure
+    description: "A scheduled batch job failed because of the job itself or its data."
+  - name: db_timeout
+    description: "Database or query timeouts / connection exhaustion."
+  - name: warehouse_saturated
+    description: "A data warehouse is overloaded (queued queries, slow loads)."
+  - name: infra_alert
+    description: "Host, network or platform alert that is not a job defect."
+  - name: environmental_transient
+    description: "The job itself is fine and an environment problem (host/agent restart, network, storage, DNS, maintenance) made it fail."
+  - name: other_unknown
+    description: "Not an operational incident for this project, or not enough information."
+
 context_budgets:
   max_log_chars: 3500
   max_db_rows: 20

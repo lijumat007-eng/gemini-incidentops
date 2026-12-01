@@ -16,10 +16,14 @@ service_catalog:
 job_patterns:
   - "AUTOSYS_EOD_*"
   - "AUTOSYS_FX_*"
-issue_types:
-  - missing_table_mapping
-  - db_timeout
-  - upstream_feed_delay
+# Kinds of incident triage may choose for this project, on top of the defaults in global_policies.yaml.
+incident_families:
+  - name: missing_table_mapping
+    description: "A job cannot resolve its target table (registry/config mapping missing or wrong)."
+  - name: upstream_feed_delay
+    description: "An upstream transaction file arrived late or incomplete."
+  - name: duplicate_data_load
+    description: "An upstream file or batch was loaded more than once, so totals are inflated."
 
 databases:
   # The settlement platform's own database (local demo: Postgres schema bankops, scripts/pg_setup.py).
@@ -170,6 +174,7 @@ remediation:
       - "Confirm AutoSys exit code 0"
     dry_run: yaml_registry
     dry_run_params:
+      registry_file: config/batch_table_registry.yaml   # the file the PR changes; the other keys are the entry
       target_table: SETTLEMENT_LEDGER_V2
       schema: PROD_FINANCE
   remedies:

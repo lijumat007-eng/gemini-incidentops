@@ -66,6 +66,8 @@ const STATUS = {
   VERIFIED_RESOLVED: { label: "Resolved", tone: "done" },
   ESCALATED: { label: "Needs a person", tone: "alert" },
   FAILED: { label: "Failed", tone: "alert" },
+  REASSIGNED: { label: "Reassigned", tone: "done" },
+  CLOSED_EXTERNALLY: { label: "Closed in ServiceNow", tone: "done" },
 };
 // A proposal blocked by its pre-check (e.g. force success on a run that didn't complete) needs a person.
 const isBlocked = (inc) => inc.status === "AWAITING_EMAIL_APPROVAL" && inc.email_approval?.status === "BLOCKED";
@@ -86,7 +88,7 @@ function Sev({ value }) {
 // Lower = needs attention sooner.
 const ATTENTION_ORDER = {
   AWAITING_EMAIL_APPROVAL: 0, FAILED: 1, ESCALATED: 1, VOICE_BRIDGE_ACTIVE: 2,
-  EXECUTING: 3, ANALYZING: 3, TRIAGING: 3, IN_PROGRESS: 3, VERIFIED_RESOLVED: 9,
+  EXECUTING: 3, ANALYZING: 3, TRIAGING: 3, IN_PROGRESS: 3, VERIFIED_RESOLVED: 9, REASSIGNED: 9, CLOSED_EXTERNALLY: 9,
 };
 
 /* Five-step progress shown on the incident page. */
@@ -134,6 +136,11 @@ function describeEvent(ev) {
     case "email_pr_rejected": return `Proposal rejected: ${d.reason}`;
     case "resolved_and_card_drafted": return "Resolved and learning drafted";
     case "stage_failed": return `Failed: ${d.error}`;
+    case "reassignment_suggested": return `Suggested moving it to ${d.to_project || d.to_group}: ${(d.reason || "").slice(0, 80)}`;
+    case "reassignment_rejected": return "Suggested reassignment rejected";
+    case "reassigned": return `Reassigned to ${[d.to_project, d.to_group].filter(Boolean).join(" / ")} by ${ev.actor}`;
+    case "ticket_closed_in_servicenow": return `Ticket ${(d.state || "closed").toLowerCase()} in ServiceNow by ${ev.actor.replace("servicenow:", "")}`;
+    case "ticket_reassigned_in_servicenow": return `Ticket moved to ${d.to_group} in ServiceNow`;
     default: return humanize(ev.action);
   }
 }
@@ -594,6 +601,31 @@ function NextAction({ incident, card, onOpenWarRoom, onRefresh, onPreviewEmail }
       );
       break;
 
+    case "REASSIGNED":
+      tone = "done";
+      body = (
+        <>
+          <h2>Reassigned</h2>
+          <p className="muted">
+            {[incident.reassignment?.project_id, incident.reassignment?.assignment_group].filter(Boolean).join(" / ") || "Another team"}
+            {incident.reassignment?.reason ? ` — ${incident.reassignment.reason}` : ""}
+            {incident.reassignment?.decided_by ? ` (by ${incident.reassignment.decided_by})` : ""}
+          </p>
+          {incident.reassigned_to && <a className="btn" href={`#incident/${incident.reassigned_to}`}>Open the new incident →</a>}
+        </>
+      );
+      break;
+
+    case "CLOSED_EXTERNALLY":
+      tone = "done";
+      body = (
+        <>
+          <h2>Closed in ServiceNow</h2>
+          <p className="muted">Someone resolved, closed or cancelled the ticket in ServiceNow, so IncidentOps stopped working on it.</p>
+        </>
+      );
+      break;
+
     case "FAILED":
       tone = "alert";
       body = (
@@ -612,7 +644,7 @@ function NextAction({ incident, card, onOpenWarRoom, onRefresh, onPreviewEmail }
           <h2>Resolved{incident.execution?.remedy && incident.execution.remedy !== "code_fix_pr" ? ` · ${remedyLabel(incident.execution.remedy)}` : ""}</h2>
           <dl className="kv" style={{ marginBottom: 14 }}>
             {incident.execution?.action_summary && <><dt>What was done</dt><dd>{incident.execution.action_summary}</dd></>}
-            {incident.execution?.pr_number && <><dt>Pull request</dt><dd>{incident.execution.pr_url ? <a href={incident.execution.pr_url} target="_blank" rel="noreferrer">{incident.execution.pr_number}</a> : incident.execution.pr_number}</dd></>}
+            {incident.execution?.pr_number && <><dt>Pull request</dt><dd>{incident.execution.pr_url?.startsWith("http") ? <a href={incident.execution.pr_url} target="_blank" rel="noreferrer">{incident.execution.pr_number}</a> : <>{incident.execution.pr_number} <span className="muted small">(simulated)</span></>}</dd></>}
             {incident.execution?.servicenow_change_number && <><dt>Change</dt><dd>{incident.execution.servicenow_change_number}</dd></>}
             <dt>Approved by</dt><dd>{incident.email_approval?.approved_by}</dd>
             <dt>Check</dt><dd>{incident.execution?.post_check_summary}</dd>
@@ -711,8 +743,87 @@ function Activity({ incident }) {
   );
 }
 
+function SuggestedReassignment({ incident, projects, onRefresh }) {
+  const r = incident.reassignment;
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const target = projects.find((p) => p.project_id === r.project_id)?.display_name || r.project_id;
+  const decide = async (approve) => {
+    setBusy(true); setError("");
+    const approver = readStore("incidentops_approver", "") || readStore("incidentops_name", "") || "operator";
+    const res = await postJson(`/api/incidents/${incident.id}/reassignment/decision`, { approve, approver }, true);
+    if (!res.ok) setError(await errorText(res));
+    setBusy(false);
+    await onRefresh();
+  };
+  return (
+    <div className="card card-pad next tone-approval">
+      <h2>Move this incident to {[target, r.assignment_group].filter(Boolean).join(" / ")}?</h2>
+      <p className="muted">
+        Suggested by {humanize(r.suggested_by)}{r.confidence ? ` (${Math.round(r.confidence * 100)}% sure)` : ""}: {r.reason || "no reason given"}
+      </p>
+      {error && <div className="error-box">{error}</div>}
+      <div className="btn-row">
+        <button className="btn btn-primary" disabled={busy} onClick={() => decide(true)}>Approve reassignment</button>
+        <button className="btn" disabled={busy} onClick={() => decide(false)}>Reject</button>
+      </div>
+    </div>
+  );
+}
+
+function ReassignForm({ incident, projects, onClose, onDone }) {
+  const [projectId, setProjectId] = useState("");
+  const [group, setGroup] = useState("");
+  const [reason, setReason] = useState("");
+  const [approver, setApprover] = useState(readStore("incidentops_approver", "") || readStore("incidentops_name", ""));
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const submit = async () => {
+    setBusy(true); setError("");
+    writeStore("incidentops_approver", approver.trim());
+    const res = await postJson(`/api/incidents/${incident.id}/reassign`,
+      { project_id: projectId || null, assignment_group: group.trim(), reason: reason.trim(), approver: approver.trim() }, true);
+    setBusy(false);
+    if (!res.ok) { setError(await errorText(res)); return; }
+    const moved = await res.json();
+    onDone(moved.id !== incident.id ? moved.id : null);
+  };
+  return (
+    <Modal title="Reassign incident" onClose={onClose}
+      footer={<>
+        <button className="btn" onClick={onClose}>Cancel</button>
+        <button className="btn btn-primary" disabled={busy || (!projectId && !group.trim())} onClick={submit}>Reassign</button>
+      </>}>
+      <p className="small muted" style={{ marginTop: 0 }}>
+        Another project: this incident closes and a new one starts under that project (its own data, checks and fixes),
+        linked to the same ServiceNow ticket. Another ServiceNow group: the ticket is handed over there with a work note.
+      </p>
+      {error && <div className="error-box">{error}</div>}
+      <div className="form-grid">
+        <div className="field"><label htmlFor="ra-p">Project</label>
+          <select id="ra-p" value={projectId} onChange={(e) => setProjectId(e.target.value)}>
+            <option value="">— keep {incident.project_id} —</option>
+            {projects.filter((p) => p.project_id !== incident.project_id).map((p) => <option key={p.project_id} value={p.project_id}>{p.display_name}</option>)}
+          </select>
+        </div>
+        <div className="field"><label htmlFor="ra-g">ServiceNow assignment group (optional)</label>
+          <input id="ra-g" placeholder="e.g. Database Team" value={group} onChange={(e) => setGroup(e.target.value)} />
+        </div>
+        <div className="field"><label htmlFor="ra-r">Reason</label>
+          <input id="ra-r" value={reason} onChange={(e) => setReason(e.target.value)} />
+        </div>
+        <div className="field"><label htmlFor="ra-a">Your name (recorded as approver)</label>
+          <input id="ra-a" value={approver} onChange={(e) => setApprover(e.target.value)} />
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
 function IncidentPage({ incident, learningCards, projects, onBack, onRefresh, onOpenWarRoom }) {
   const [emailOpen, setEmailOpen] = useState(false);
+  const [reassignOpen, setReassignOpen] = useState(false);
+  const canReassign = !["EXECUTING", "VERIFIED_RESOLVED", "REASSIGNED", "CLOSED_EXTERNALLY"].includes(incident.status);
   const card = learningCards.find((c) => c.card_id === incident.learning_card_id);
   const project = projects.find((p) => p.project_id === incident.project_id);
 
@@ -745,6 +856,9 @@ function IncidentPage({ incident, learningCards, projects, onBack, onRefresh, on
 
       <div className="two-col">
         <div>
+          {incident.reassignment?.status === "PENDING" && canReassign && (
+            <><SuggestedReassignment incident={incident} projects={projects} onRefresh={onRefresh} /><div style={{ height: 16 }} /></>
+          )}
           <NextAction
             incident={incident}
             card={card}
@@ -773,9 +887,17 @@ function IncidentPage({ incident, learningCards, projects, onBack, onRefresh, on
           {incident.status === "AWAITING_EMAIL_APPROVAL" && (
             <button className="btn" style={{ width: "100%", marginTop: 16 }} onClick={onOpenWarRoom}>Discuss in War Room</button>
           )}
+          {canReassign && (
+            <button className="btn btn-ghost" style={{ width: "100%", marginTop: 8 }} onClick={() => setReassignOpen(true)}>Reassign…</button>
+          )}
+          {incident.reassigned_from && <p className="small muted">Reassigned from <a href={`#incident/${incident.reassigned_from}`}>{incident.reassigned_from}</a></p>}
         </aside>
       </div>
 
+      {reassignOpen && (
+        <ReassignForm incident={incident} projects={projects} onClose={() => setReassignOpen(false)}
+          onDone={async (newId) => { setReassignOpen(false); await onRefresh(); if (newId) window.location.hash = `#incident/${newId}`; }} />
+      )}
       {emailOpen && incident.email_approval && (
         <Modal
           wide

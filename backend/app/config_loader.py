@@ -35,8 +35,26 @@ class SQLGuardrailPolicy(BaseModel):
     max_rows: int = 50
 
 
+class IncidentFamily(BaseModel):
+    """A kind of incident the triage agent may choose. Defaults in global_policies.yaml; projects add their own."""
+
+    name: str
+    description: str = ""
+
+
+DEFAULT_INCIDENT_FAMILIES = [
+    IncidentFamily(name="batch_failure", description="A scheduled batch job failed because of the job itself or its data."),
+    IncidentFamily(name="db_timeout", description="Database or query timeouts / connection exhaustion."),
+    IncidentFamily(name="warehouse_saturated", description="A data warehouse is overloaded (queued queries, slow loads)."),
+    IncidentFamily(name="infra_alert", description="Host, network or platform alert that is not a job defect."),
+    IncidentFamily(name="environmental_transient", description="The job itself is fine and an environment problem (host/agent restart, network, storage, DNS, maintenance) made it fail."),
+    IncidentFamily(name="other_unknown", description="Not an operational incident for this project, or not enough information."),
+]
+
+
 class GlobalPolicies(BaseModel):
     model_defaults: dict[str, str] = Field(default_factory=dict)
+    incident_families: list[IncidentFamily] = Field(default_factory=lambda: list(DEFAULT_INCIDENT_FAMILIES))
     context_budgets: ContextBudgets = Field(default_factory=ContextBudgets)
     model_armor: ModelArmorPolicy = Field(default_factory=ModelArmorPolicy)
     sql_guardrail: SQLGuardrailPolicy = Field(default_factory=SQLGuardrailPolicy)
@@ -238,6 +256,9 @@ class ProjectConfig(BaseModel):
     issue_types: list[str] = Field(default_factory=list)
     databases: list[DatabaseConfig] = Field(default_factory=list)
     data_checks: list[DataCheckConfig] = Field(default_factory=list)
+    # Extra incident families for this project (on top of global_policies.yaml). issue_types (names only)
+    # count too.
+    incident_families: list[IncidentFamily] = Field(default_factory=list)
     # Read-only queries whose results are always shown to the agents at intake (e.g. the job's status in the
     # scheduler, its last runs). Same fields as data_checks; rows are context, not failures.
     context_queries: list[DataCheckConfig] = Field(default_factory=list)
@@ -289,6 +310,17 @@ class ProjectRegistry:
             loaded[cfg.project_id] = cfg
             self._project_files[cfg.project_id] = file
         return loaded
+
+    def incident_families(self, project: "ProjectConfig | None") -> list[IncidentFamily]:
+        """The families triage may choose for this project: global ones, then the project's own."""
+        out: dict[str, IncidentFamily] = {f.name: f for f in self.global_policies.incident_families}
+        if project:
+            for f in project.incident_families:
+                out[f.name] = f
+            for name in project.issue_types:
+                out.setdefault(name, IncidentFamily(name=name))
+        out.setdefault("other_unknown", IncidentFamily(name="other_unknown", description="None of the above."))
+        return list(out.values())
 
     def list_projects(self) -> list[ProjectConfig]:
         return list(self.projects.values())

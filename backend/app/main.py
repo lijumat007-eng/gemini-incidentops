@@ -15,7 +15,7 @@ from pydantic import BaseModel
 
 from app.agents.gemini_clients import GeminiAgentSuite
 from app.agents.war_room_hub import WarRoomHub
-from app.agents.voice_war_room import VoiceWarRoomBridge
+from app.agents.voice_war_room import VoiceWarRoomBridge, narrate_event
 from app.config import settings
 from app.config_loader import ProjectConfig, ProjectRegistry
 from app.models import IncidentRecord, InvalidStateError, RemediationFailedError
@@ -253,9 +253,65 @@ def create_app(custom_db_path: str | None = None, config_dir: str | Path | None 
         return await run_action(start_from_alert(source, payload))
 
     sn_source = alert_sources.get("servicenow")
+    owner_group = (sn_source.owner_group if sn_source else "") or ""
     poller = ServiceNowPoller(
-        servicenow, sn_source or AlertSourceConfig(), lambda source, record: start_from_alert(source, record)
+        servicenow, sn_source or AlertSourceConfig(), lambda source, record: start_from_alert(source, record),
+        sync=lambda: graph.sync_from_servicenow(owner_group),
     )
+
+    # IncidentOps -> ServiceNow: milestone work notes on the linked ticket, so people there can follow along.
+    journal_actions = {
+        "initial_rca", "initial_rca_auto_clear", "direct_to_approval", "rca_email_sent", "proposal_blocked",
+        "email_pr_rejected", "escalated_to_human", "reassignment_suggested", "stage_failed",
+    }
+
+    def _journal(incident_id: str, stage: str, actor: str, action: str, details: dict[str, Any]) -> None:
+        if action not in journal_actions:
+            return
+        inc = store.get_incident(incident_id)
+        if not inc or not inc.servicenow_sys_id:
+            return
+        if action in ("initial_rca", "initial_rca_auto_clear") and inc.hypotheses:
+            top = inc.hypotheses[0]
+            text = (f"IncidentOps diagnosis ({int(top.confidence * 100)}%): {top.title}. "
+                    f"Suggested remedy: {inc.recommended_remedy or 'to be decided'}.")
+        elif action == "escalated_to_human":
+            text = "IncidentOps: not confident enough to act; a person needs to take this incident."
+        else:
+            text = "IncidentOps: " + (narrate_event(action, actor, details) or action)
+        asyncio.get_running_loop().create_task(_post_note(inc.servicenow_sys_id, text))
+
+    async def _post_note(sys_id: str, text: str) -> None:
+        try:
+            await servicenow.add_work_note(sys_id, text[:3900])
+        except Exception as exc:
+            logger.warning("Could not add a ServiceNow work note: %s", exc)
+
+    graph.add_audit_listener(_journal)
+
+    class ReassignRequest(BaseModel):
+        project_id: str | None = None
+        assignment_group: str = ""
+        reason: str = ""
+        approver: str = ""
+
+    class ReassignDecision(BaseModel):
+        approve: bool
+        approver: str = ""
+
+    @app.post("/api/incidents/{incident_id}/reassign")
+    async def reassign_incident(incident_id: str, req: ReassignRequest, operator: str = Depends(require_operator)):
+        """A person moves the incident to another project and/or ServiceNow assignment group."""
+        approver = (req.approver or operator or "operator").strip()[:80]
+        return await run_action(graph.reassign(
+            incident_id, (req.project_id or None), req.assignment_group.strip(), req.reason, approver,
+        ))
+
+    @app.post("/api/incidents/{incident_id}/reassignment/decision")
+    async def decide_reassignment(incident_id: str, req: ReassignDecision, operator: str = Depends(require_operator)):
+        """Approve or reject an agent's suggested reassignment."""
+        approver = (req.approver or operator or "operator").strip()[:80]
+        return await run_action(graph.decide_reassignment(incident_id, req.approve, approver))
     app.state.servicenow_poller = poller
 
     @app.post("/api/servicenow/poll")
@@ -266,7 +322,7 @@ def create_app(custom_db_path: str | None = None, config_dir: str | Path | None 
         if sn_source is None or not sn_source.poll.query:
             raise HTTPException(status_code=409, detail="No servicenow.poll.query in config/alert_sources.yaml")
         try:
-            return {"picked_up": await poller.poll_once()}
+            return {"picked_up": await poller.poll_once(), "synced": await graph.sync_from_servicenow(owner_group)}
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"ServiceNow poll failed: {type(exc).__name__}: {exc}")
 

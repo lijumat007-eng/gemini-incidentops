@@ -30,6 +30,8 @@ class PollConfig(BaseModel):
 class AlertSourceConfig(BaseModel):
     fields: dict[str, Any] = Field(default_factory=dict)
     links_servicenow: bool = False
+    # ServiceNow assignment group IncidentOps works for. A linked ticket moved to another group is handed off.
+    owner_group: str = ""
     poll: PollConfig = Field(default_factory=PollConfig)
 
 

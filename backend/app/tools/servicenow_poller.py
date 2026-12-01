@@ -1,6 +1,9 @@
 """
 Pick up new ServiceNow tickets by polling (for a PDI, or any instance that can't call IncidentOps back).
 
+Each cycle also reads back the linked tickets (two-way sync): a ticket resolved, closed or cancelled in ServiceNow,
+or moved to another assignment group, stops the matching IncidentOps incident.
+
 Runs in the background when SERVICENOW_MODE=pdi and alert_sources.yaml -> servicenow.poll.enabled. Each new
 ticket matching the configured query is mapped (alert_mapping) and started as an incident. Starting it links the
 ticket and moves it to In Progress, so the next poll doesn't see it again; incidents are also deduped on the
@@ -16,10 +19,14 @@ logger = logging.getLogger(__name__)
 
 
 class ServiceNowPoller:
-    def __init__(self, adapter: Any, source: AlertSourceConfig, start: Callable[[str, dict[str, Any]], Awaitable[Any]]):
+    def __init__(
+        self, adapter: Any, source: AlertSourceConfig, start: Callable[[str, dict[str, Any]], Awaitable[Any]],
+        sync: Callable[[], Awaitable[list[dict[str, Any]]]] | None = None,
+    ):
         self.adapter = adapter
         self.source = source
         self.start = start  # (source_name, payload) -> started incident
+        self.sync = sync  # () -> changes applied from ServiceNow to linked incidents
         self._lock = asyncio.Lock()
         self._task: asyncio.Task | None = None
         self.last_error: str = ""
@@ -53,6 +60,10 @@ class ServiceNowPoller:
                 found = await self.poll_once()
                 if found:
                     logger.info("ServiceNow poll: %s", found)
+                if self.sync is not None:
+                    changed = await self.sync()
+                    if changed:
+                        logger.info("ServiceNow sync: %s", changed)
                 self.last_error = ""
             except asyncio.CancelledError:
                 raise

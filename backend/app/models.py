@@ -18,6 +18,10 @@ class IncidentStatus(str, Enum):
     VERIFIED_RESOLVED = "VERIFIED_RESOLVED"
     ESCALATED = "ESCALATED"
     FAILED = "FAILED"
+    # Handed to another project (a new incident) or another ServiceNow group; this incident is closed.
+    REASSIGNED = "REASSIGNED"
+    # Resolved, closed or cancelled by someone in ServiceNow before IncidentOps finished.
+    CLOSED_EXTERNALLY = "CLOSED_EXTERNALLY"
 
 
 class RemediationFailedError(RuntimeError):
@@ -159,10 +163,25 @@ class AuditEvent(BaseModel):
     timestamp: str = Field(default_factory=utc_now)
 
 
+class ReassignmentProposal(BaseModel):
+    """Move this incident to another project and/or ServiceNow assignment group. Suggested by an agent (routing
+    or the War Room) and applied only when a person approves; a person can also reassign directly."""
+
+    project_id: str | None = None
+    assignment_group: str = ""
+    reason: str = ""
+    suggested_by: str = ""
+    confidence: float = 0.0
+    status: str = "PENDING"  # PENDING | APPROVED | REJECTED
+    created_at: str = Field(default_factory=utc_now)
+    decided_by: str = ""
+    decided_at: str = ""
+
+
 class IncidentRecord(BaseModel):
     id: str
     idempotency_key: str
-    project_id: str = "settlement-batch"
+    project_id: str = "unassigned"
     servicenow_sys_id: str | None = None
     servicenow_number: str | None = None
     source_system: str = "autosys"
@@ -197,5 +216,9 @@ class IncidentRecord(BaseModel):
     # Remedy the diagnosis recommends (from the project's catalog) and why; people can override it.
     recommended_remedy: str | None = None
     remedy_rationale: str = ""
+    # Reassignment: a pending/decided suggestion, and links between the old and the new incident.
+    reassignment: ReassignmentProposal | None = None
+    reassigned_to: str | None = None
+    reassigned_from: str | None = None
     created_at: str = Field(default_factory=utc_now)
     updated_at: str = Field(default_factory=utc_now)

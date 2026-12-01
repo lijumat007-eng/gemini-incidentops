@@ -13,10 +13,13 @@ service_catalog:
 job_patterns:
   - "AIRFLOW_DW_*"
   - "SNOWFLAKE_LOAD_*"
-issue_types:
-  - warehouse_suspended
-  - schema_drift
-  - copy_into_error
+incident_families:
+  - name: warehouse_suspended
+    description: "The Snowflake warehouse is suspended or resized, so loads cannot run."
+  - name: schema_drift
+    description: "A source schema changed (column added/renamed/retyped) and loads break."
+  - name: copy_into_error
+    description: "COPY INTO failed on bad files or formats."
 
 databases:
   - id: snowflake_prod_ro

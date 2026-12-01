@@ -18,9 +18,8 @@ AGENT_USER_ID = "incidentops"
 
 CLASSIFY_INSTRUCTION = (
     "You classify production incidents for an SRE team. Reply with JSON only, matching the schema. "
-    "incident_family must be one of: batch_failure, db_timeout, warehouse_saturated, infra_alert, "
-    "environmental_transient, other_unknown. Use environmental_transient when the job itself is fine and an "
-    "environment problem (host/agent restart, network, storage, DNS, maintenance) made it fail. "
+    "incident_family must be exactly one of the names listed under 'Incident families' in the prompt "
+    "(each with what it means); use other_unknown when none fits. "
     "severity is P1, P2 or P3. confidence is between 0.0 and 1.0. Set is_in_scope=false and a low confidence "
     "when the report is not an operational incident for this project."
 )
@@ -41,7 +40,7 @@ REMEDY_INSTRUCTION = (
 )
 
 _PROMPT_KEYS = (
-    "Profile", "Project", "Job/Resource", "Title", "Description", "Reported Severity",
+    "Profile", "Project", "Job/Resource", "Title", "Description", "Reported Severity", "Incident families",
     "Default service", "Owner team", "Evidence",
     "Top hypothesis", "Audit rows", "Remedies", "Default remedy", "Data sources",
 )
@@ -85,6 +84,21 @@ def audit_row_is_clean(row: dict[str, Any]) -> bool:
     return bool(statuses) and all(s in _CLEAN_STATUSES for s in statuses)
 
 
+class RoutingChoice(BaseModel):
+    """output_schema of the routing agent: which configured project owns an incident nobody claimed."""
+
+    project_id: str = ""
+    rationale: str = ""
+    confidence: float = 0.0
+
+
+ROUTING_INSTRUCTION = (
+    "You route production incidents to the team/project that owns them. Pick exactly one project_id from the "
+    "Projects list in the prompt, or an empty project_id if none plausibly owns it. Reply with JSON only, "
+    "matching the schema: project_id, rationale (one sentence), confidence 0.0-1.0."
+)
+
+
 class RemedyChoice(BaseModel):
     """output_schema of the remedy agent."""
 
@@ -108,13 +122,15 @@ def remedy_prompt(
 
 def classify_prompt(
     profile: str, project_id: str, job_id: str, title: str, description: str,
-    severity: str, default_service: str, owner_team: str,
+    severity: str, default_service: str, owner_team: str, families: list[Any] | None = None,
 ) -> str:
+    fams = "\n".join(f"- {f.name}: {f.description}" for f in (families or []))
     return (
         f"Profile: {profile}\n"
         f"Project: {project_id}\nJob/Resource: {job_id}\nTitle: {title}\n"
         f"Description: {description}\nReported Severity: {severity}\n"
         f"Default service: {default_service}\nOwner team: {owner_team}"
+        + (f"\nIncident families:\n{fams}" if fams else "")
     )
 
 
@@ -200,16 +216,22 @@ class GeminiAgentSuite:
         project_id: str = "",
         default_service: str = "",
         owner_team: str = "",
+        families: list[Any] | None = None,
     ) -> TriageResult:
-        """Decision 1 profile: closed-set routing + confidence scoring."""
+        """Decision 1 profile: closed-set routing + confidence scoring, over the project's configured families."""
         rule = self._fallback_classify(job_id, title, description, severity, project_id, default_service, owner_team)
         prompt = classify_prompt(
-            self.settings.decisions_api_profile, project_id, job_id, title, description, severity, default_service, owner_team
+            self.settings.decisions_api_profile, project_id, job_id, title, description, severity, default_service,
+            owner_team, families=families,
         )
         triage = await self._run_agent(self.build_classify_agent(), prompt, TriageResult, label=job_id)
         if triage is None:
             return rule
         triage.confidence = min(max(float(triage.confidence), 0.0), 1.0)
+        allowed = {f.name for f in (families or [])}
+        if allowed and triage.incident_family not in allowed:
+            logger.warning("Triage chose unknown family %r for %s; using other_unknown", triage.incident_family, job_id)
+            triage.incident_family = "other_unknown"
         if triage.severity not in {"P1", "P2", "P3"}:
             triage.severity = severity if severity in {"P1", "P2", "P3"} else "P1"
         return triage
@@ -344,6 +366,22 @@ class GeminiAgentSuite:
         return self._make_agent(
             "classify_agent", self.settings.gemini_hydrogen_model, CLASSIFY_INSTRUCTION, TriageResult, self._mock_classify, 0.1
         )
+
+    async def suggest_project(self, job_id: str, title: str, description: str, projects: list[Any]) -> RoutingChoice:
+        """Suggest the project for an unclaimed incident. A suggestion only: a person approves it."""
+        lines = "\n".join(
+            f"- {p.project_id}: {p.display_name}; team {p.owner_team}; jobs {', '.join(p.job_patterns) or '-'}; "
+            f"services {', '.join(p.service_catalog) or '-'}" for p in projects
+        )
+        prompt = f"Job/Resource: {job_id}\nTitle: {title}\nDescription: {description}\nProjects:\n{lines}"
+        agent = self._make_agent("routing_agent", self.settings.gemini_hydrogen_model, ROUTING_INSTRUCTION,
+                                 RoutingChoice, lambda _req: RoutingChoice().model_dump_json(), 0.0)
+        choice = await self._run_agent(agent, prompt, RoutingChoice, label=job_id)
+        known = {p.project_id for p in projects}
+        if choice is None or choice.project_id not in known:
+            return RoutingChoice()
+        choice.confidence = min(max(float(choice.confidence), 0.0), 1.0)
+        return choice
 
     def build_remedy_agent(self) -> Any:
         """Chooses one remedy from the project's catalog. A pick-one question: the planned gemini-decision-1
