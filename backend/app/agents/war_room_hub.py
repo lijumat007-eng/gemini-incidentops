@@ -194,6 +194,9 @@ class WarRoom:
     async def voice_text(self, p: Participant, text: str, language: str | None, latency_ms: int) -> None:
         if language:
             self.language = language
+        if self.live is not None and self.live_ok and await self._ask_live(p, text):
+            return
+        # Offline / Live unavailable: the rule-based reply (data checks, audit check, remedy intents).
         self._quiet += 1
         try:
             updated, reply = await self.hub.graph.process_voice_turn(
@@ -213,6 +216,22 @@ class WarRoom:
             "from": p.id,
         })
         await self.speak(f"Speak this update naturally in {language_label(self.language)}: {reply.text}")
+
+    async def _ask_live(self, p: Participant, text: str) -> bool:
+        """A typed War Room turn answered by Gemini Live, exactly like a spoken one: it can query the data, show
+        panels and propose fixes with its tools. The turn is screened and recorded first. Returns False when
+        Live can't take it (then the caller falls back to the rule-based reply)."""
+        updated = await self.hub.graph.record_spoken_transcript(
+            self.incident_id, "sre", text, language_hint=self.language, speaker_name=p.name, channel="typed"
+        )
+        await self.broadcast({"type": "incident_updated", "incident": self.hub.public_incident(updated)})
+        sent = await self.live.speak(
+            f"{p.name} typed in the War Room: {text}\nAnswer in {language_label(self.language)}. "
+            "Use your tools (e.g. query_data) when the answer needs data."
+        )
+        if sent:
+            await p.send_json({"type": "live_thinking", "message": "Gemini Live is answering…"})
+        return sent
 
     async def start_screen_share(self, p: Participant) -> None:
         current = self.participants.get(self.screen_sharer or "")

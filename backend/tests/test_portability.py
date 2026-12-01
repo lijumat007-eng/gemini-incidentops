@@ -96,3 +96,24 @@ def test_war_room_audit_reply_names_the_projects_own_table(lang):
     assert "ORDERS_AUDIT" in reply.text and "Orders router lost ORDERS_V3 (90%)" in reply.text
     assert "BATCH_RUN_AUDIT" not in reply.text and "96%" not in reply.text
     assert reply.triggered_check == "query_orders_audit"
+
+
+def test_a_stuck_model_call_times_out_to_the_safe_fallback(real_suite, monkeypatch):
+    """A hung Gemini call (network stall, laptop sleep) must not block intake: the call is abandoned."""
+    monkeypatch.setattr(settings, "gemini_call_timeout_sec", 1)
+
+    class StuckRunner:
+        def __init__(self, *a, **k):
+            pass
+
+        async def run_async(self, **kwargs):
+            await asyncio.sleep(30)
+            yield None
+
+    import google.adk.runners as runners
+
+    monkeypatch.setattr(runners, "Runner", StuckRunner)
+    t0 = time.perf_counter()
+    triage = asyncio.run(real_suite.classify_incident("JOB_X", "t", "d", "P2", project_id="p"))
+    assert time.perf_counter() - t0 < 10
+    assert triage.routed_subagent == "human-triage"  # the generic fallback sends it to a person

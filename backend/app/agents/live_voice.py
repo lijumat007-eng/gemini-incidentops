@@ -480,13 +480,15 @@ class LiveVoiceLink:
         if self.connected:
             self._queue.send_audio_stream_end()
 
-    async def speak(self, text: str, record_transcript: bool = True) -> None:
+    async def speak(self, text: str, record_transcript: bool = True) -> bool:
+        """Send a text turn to the model. Returns False if the Live session is down and could not reconnect."""
         if not await self._ensure_connected():
-            return
+            return False
         from google.genai import types
         self._skip_next_out_transcript = not record_transcript
         self._queue.send_content(types.Content(role="user", parts=[types.Part(text=text)]))
         self._expect_answer(text)
+        return True
 
     # ------------------------------------------------------------------ events
 

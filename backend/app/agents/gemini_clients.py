@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import re
@@ -464,15 +465,25 @@ class GeminiAgentSuite:
             runner = Runner(app_name=AGENT_APP_NAME, agent=agent, session_service=sessions)
             session_id = f"{agent.name}-{uuid.uuid4().hex[:12]}"
             await sessions.create_session(app_name=AGENT_APP_NAME, user_id=AGENT_USER_ID, session_id=session_id)
-            text = ""
-            async for event in runner.run_async(
-                user_id=AGENT_USER_ID,
-                session_id=session_id,
-                new_message=types.Content(role="user", parts=[types.Part(text=prompt)]),
-            ):
-                if event.is_final_response() and event.content and event.content.parts:
-                    text = "".join(p.text or "" for p in event.content.parts)
+
+            async def collect() -> str:
+                text = ""
+                async for event in runner.run_async(
+                    user_id=AGENT_USER_ID,
+                    session_id=session_id,
+                    new_message=types.Content(role="user", parts=[types.Part(text=prompt)]),
+                ):
+                    if event.is_final_response() and event.content and event.content.parts:
+                        text = "".join(p.text or "" for p in event.content.parts)
+                return text
+
+            # A stuck model call must not block the incident forever: give up and use the safe fallback.
+            text = await asyncio.wait_for(collect(), timeout=float(self.settings.gemini_call_timeout_sec))
             return schema.model_validate_json(text) if text.strip() else None
+        except asyncio.TimeoutError:
+            logger.warning("%s timed out after %ss for %s; using the fallback", agent.name,
+                           self.settings.gemini_call_timeout_sec, label)
+            return None
         except Exception:
             logger.exception("%s failed for %s; using rule-based fallback", agent.name, label)
             return None

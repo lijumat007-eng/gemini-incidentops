@@ -1054,9 +1054,11 @@ function WarRoomPanel({ incident, project, onClose, onIncidentUpdated }) {
       } else if (msg.type === "audio_chunk" && msg.data) {
         playPcmChunk(msg.data, msg.sample_rate || 24000);
       } else if (msg.type === "turn_complete") {
+        setWaiting(false);
         setLiveDraft(null);
         setAudioLevel(0);
       } else if (msg.type === "live_transcript_delta") {
+        if (msg.speaker === "bot") setWaiting(false);
         setLiveDraft({ speaker: msg.speaker, text: msg.text, name: msg.name });
       } else if (msg.type === "presence") {
         setParticipants(msg.participants || []);
@@ -1093,6 +1095,7 @@ function WarRoomPanel({ incident, project, onClose, onIncidentUpdated }) {
         setWaiting(false);
         notice(msg.message);
       } else if (msg.type === "live_unavailable") {
+        setWaiting(false);
         stopMic();
         setNativeAudio(false);
         nativeAudioRef.current = false;

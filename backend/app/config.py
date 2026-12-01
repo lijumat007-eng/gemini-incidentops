@@ -40,6 +40,8 @@ class Settings(BaseSettings):
     gemini_live_vad_end_sensitivity: str = "high"  # "low" | "high" | ""; high = ends the turn sooner
     gemini_live_vad_silence_ms: int = 700  # silence that ends a spoken turn (0 = model default)
     decisions_api_profile: str = "decision-1"
+    # Text agents (triage, RCA, remedy): a call that takes longer is abandoned and the safe fallback is used.
+    gemini_call_timeout_sec: int = 120
 
     # Email & Git PR
     email_mode: str = "mock"  # "mock" | "smtp"

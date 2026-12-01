@@ -32,10 +32,13 @@ def test_two_participants_share_one_live_session(live_client):
             assert len(joined["participants"]) == 2
             _wait_for(lambda: any("Liju just joined" in t for t in lv.STATE["spoken"]))
 
-            # Anna types; both see the answer.
+            # Anna types; the question goes to the shared Live session, and both see it in the transcript.
             anna.send_json({"type": "voice_text", "text": "What is the most likely cause?"})
-            assert _recv_until(anna, "bot_response", limit=40)["from"] == ready_a["you"]["id"]
-            assert _recv_until(liju, "bot_response", limit=40)["incident"]["id"] == inc["id"]
+            _recv_until(anna, "live_thinking", limit=40)
+            upd = _recv_until(liju, "incident_updated", limit=40)
+            while not any(t.get("speaker_name") == "Anna" for t in upd["incident"]["voice_turns"]):
+                upd = _recv_until(liju, "incident_updated", limit=40)
+            _wait_for(lambda: any("Anna typed in the War Room" in t for t in lv.STATE["spoken"]))
 
     turns = _turns(live_client, inc["id"])
     assert any(t["speaker_name"] == "Anna" and "most likely cause" in t["text"] for t in turns)
