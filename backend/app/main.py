@@ -23,6 +23,7 @@ from app.tools.alert_mapping import AlertMappingError, AlertSourceConfig, load_a
 from app.tools.servicenow_poller import ServiceNowPoller
 from app.adk.state_store import IncidentStateStore
 from app.store.database import IncidentStore
+from app.tools.data_access import demo_business_date
 from app.tools.diagnostics import DiagnosticsTool
 from app.tools.email_and_pr import EmailAndPRAdapter, approve_label
 from app.tools.servicenow_adapter import ServiceNowAdapter
@@ -137,13 +138,13 @@ def create_app(custom_db_path: str | None = None, config_dir: str | Path | None 
     class VoiceTurnRequest(BaseModel):
         speaker: str = "sre"
         text: str
-        language_hint: str = "hi-en"
+        language_hint: str = "en-IN"
         latency_ms: int = 580
 
     class CustomIncidentRequest(BaseModel):
         project_id: str | None = None
         job_id: str = "AUTOSYS_EOD_SETTLEMENT"
-        business_date: str = "2026-11-26"
+        business_date: str | None = None  # empty: today (sample-data date when offline)
         service_name: str = "settlement-batch-service"
         severity: str = "P1"
         title: str
@@ -168,6 +169,7 @@ def create_app(custom_db_path: str | None = None, config_dir: str | Path | None 
             "global_policies": registry.global_policies.model_dump(),
             "projects": [p.model_dump() for p in registry.list_projects()],
             "operator_key_required": bool(settings.operator_api_key),
+            "servicenow_live": servicenow.is_pdi,  # Demo incidents then open real ServiceNow tickets
         }
 
     @app.get("/api/projects/{project_id}/datasources")
@@ -352,7 +354,7 @@ def create_app(custom_db_path: str | None = None, config_dir: str | Path | None 
         return await run_action(graph.start_incident(
             idempotency_key=f"demo-{uuid.uuid4().hex[:8]}",
             job_id=job,
-            business_date="2026-11-26",
+            business_date=demo_business_date(proj or registry.get_project("analytics-snowflake" if is_snow else "settlement-batch")),
             service_name=service,
             title=title,
             description=description,
@@ -367,7 +369,8 @@ def create_app(custom_db_path: str | None = None, config_dir: str | Path | None 
         return await run_action(graph.start_incident(
             idempotency_key=f"custom-{uuid.uuid4().hex[:8]}",
             job_id=req.job_id,
-            business_date=req.business_date,
+            business_date=req.business_date or demo_business_date(
+                registry.get_project(req.project_id or "") or registry.resolve_project(req.job_id, req.service_name)),
             service_name=req.service_name,
             title=req.title,
             description=req.description,
@@ -533,7 +536,7 @@ def create_app(custom_db_path: str | None = None, config_dir: str | Path | None 
     async def voice_war_room_ws(
         websocket: WebSocket,
         incident_id: str,
-        lang: str = Query(default="ml-en"),
+        lang: str = Query(default="en-IN"),
         name: str = Query(default=""),
     ):
         """Join the incident's shared War Room (one Gemini Live session per incident, many participants)."""

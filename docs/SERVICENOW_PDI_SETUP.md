@@ -97,12 +97,14 @@ uv run python scripts/pg_setup.py scenario agent_restart
    - **Assignment group:** **IncidentOps Batch SRE**
 3. **Submit**. The ticket starts in state **New**.
 
+Replace `YYYY-MM-DD` with **today's date**: the scenarios in step 6 break today's data, and a different date finds nothing to check. You can also leave the date out; the alert mapping then uses today.
+
 | Scenario (step 6) | Short description | Description (use today's date) | What IncidentOps should do |
 |---|---|---|---|
-| `agent_restart` | AutoSys Fail: AUTOSYS_FX_RECON status FAILURE (exit -656) | AutoSys marked AUTOSYS_FX_RECON FAILURE (exit -656): the agent on fxbatch-02 restarted during a network blip right after the job finished writing its output. Business date 2026-11-29. | **Force success**, straight to approval (no War Room) |
-| `network_blip` | AutoSys Fail: AUTOSYS_EOD_GL_POSTING exited with code 1 | AUTOSYS_EOD_GL_POSTING failed: connection reset by peer during a network blip at 41% of postings; the partial batch was rolled back. The network has since recovered. Business date 2026-11-29. | **Re-run**. Force success would be blocked. |
-| `missing_mapping` | AutoSys P1 Batch Fail: AUTOSYS_EOD_SETTLEMENT exited with code 127 | Job AUTOSYS_EOD_SETTLEMENT failed with exit code 127 after release v2.14.0: stage 2 could not resolve the target_table handle. Business date 2026-11-29. | **Config fix (DB)**, or the code-fix PR, discussed in the War Room |
-| `duplicate_file` | AutoSys P1 Batch Fail: AUTOSYS_EOD_SETTLEMENT exited with code 2 | Job AUTOSYS_EOD_SETTLEMENT failed with exit code 2: control total mismatch, the settlement total does not match the upstream manifest. Business date 2026-11-29. | The data check finds the duplicate file, then **Reverse duplicate load** |
+| `agent_restart` | AutoSys Fail: AUTOSYS_FX_RECON status FAILURE (exit -656) | AutoSys marked AUTOSYS_FX_RECON FAILURE (exit -656): the agent on fxbatch-02 restarted during a network blip right after the job finished writing its output. Business date YYYY-MM-DD *(today)*. | **Force success**, straight to approval (no War Room) |
+| `network_blip` | AutoSys Fail: AUTOSYS_EOD_GL_POSTING exited with code 1 | AUTOSYS_EOD_GL_POSTING failed: connection reset by peer during a network blip at 41% of postings; the partial batch was rolled back. The network has since recovered. Business date YYYY-MM-DD *(today)*. | **Re-run**. Force success would be blocked. |
+| `missing_mapping` | AutoSys P1 Batch Fail: AUTOSYS_EOD_SETTLEMENT exited with code 127 | Job AUTOSYS_EOD_SETTLEMENT failed with exit code 127 after release v2.14.0: stage 2 could not resolve the target_table handle. Business date YYYY-MM-DD *(today)*. | **Config fix (DB)**, or the code-fix PR, discussed in the War Room |
+| `duplicate_file` | AutoSys P1 Batch Fail: AUTOSYS_EOD_SETTLEMENT exited with code 2 | Job AUTOSYS_EOD_SETTLEMENT failed with exit code 2: control total mismatch, the settlement total does not match the upstream manifest. Business date YYYY-MM-DD *(today)*. | The data check finds the duplicate file, then **Reverse duplicate load** |
 
 ### 8. Watch it happen
 - **Within about 30 s** (or straight away with `Invoke-RestMethod -Method Post http://localhost:8000/api/servicenow/poll`), the ticket moves to **In Progress** with an IncidentOps work note.

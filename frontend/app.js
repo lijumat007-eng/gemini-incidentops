@@ -6,6 +6,12 @@ const { useState, useEffect, useRef, useMemo } = React;
 
 // Privileged API calls (approve/reject, project admin, learning-card publish) send the operator key when the
 // backend has OPERATOR_API_KEY set. In local mode the key is not required and nothing is prompted.
+// Today's date (YYYY-MM-DD) in the browser's time zone: the default business date of a new incident.
+function localToday() {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
 function readStore(key, fallback = "") {
   try { return window.localStorage.getItem(key) || fallback; } catch { return fallback; }
 }
@@ -214,7 +220,7 @@ function NewIncidentModal({ projects, activeProjectId, onClose, onCreated }) {
     description: "",
     skip_voice: false,
     severity: "P1",
-    business_date: "2026-11-26", // the sample audit data in the local database is for this date
+    business_date: localToday(),
     ...defaultsFor(firstProject),
   });
   const [error, setError] = useState("");
@@ -935,7 +941,7 @@ function WarRoomPanel({ incident, project, onClose, onIncidentUpdated }) {
   const [noiseGate, setNoiseGate] = useState(true);
   const [pttMode, setPttMode] = useState(false);
   const [pttHeld, setPttHeld] = useState(false);
-  const [langHint, setLangHint] = useState(readStore("incidentops_lang", "ml-en"));
+  const [langHint, setLangHint] = useState(readStore("incidentops_lang", "en-IN"));
   const [notices, setNotices] = useState([]);
   const [waiting, setWaiting] = useState(false);
   const [rttMs, setRttMs] = useState(null);
@@ -1726,6 +1732,7 @@ function AdminPage({ projects, onSaved, onBack }) {
 
 function App() {
   const [projects, setProjects] = useState([]);
+  const [servicenowLive, setServicenowLive] = useState(false);
   const [activeProjectId, setActiveProjectId] = useState(readStore("incidentops_project", "ALL"));
   const [incidents, setIncidents] = useState([]);
   const [learningCards, setLearningCards] = useState([]);
@@ -1749,6 +1756,7 @@ function App() {
         fetch("/api/learning-cards").then((r) => r.json()),
       ]);
       setProjects(projData.projects || []);
+      setServicenowLive(!!projData.servicenow_live);
       setIncidents(incs);
       setLearningCards(cards);
     } catch (err) {
@@ -1806,7 +1814,9 @@ function App() {
         <Menu button={(toggle) => <button className="btn btn-primary" onClick={toggle}>New incident ▾</button>}>
           <button onClick={() => setNewOpen(true)}>Report an incident…</button>
           <hr />
-          <div className="menu-label">Demo</div>
+          <div className="menu-label" title={servicenowLive ? "Creates a real ServiceNow ticket (PDI mode)" : ""}>
+            Demo{servicenowLive ? " · creates a real ServiceNow ticket" : ""}
+          </div>
           <button onClick={() => triggerDemo(false)}>P1 failure with War Room<div className="menu-sub">Assistant waits for you to discuss</div></button>
           <button onClick={() => triggerDemo(true)}>P2 failure, straight to approval<div className="menu-sub">Diagnosis is clear, no discussion</div></button>
         </Menu>

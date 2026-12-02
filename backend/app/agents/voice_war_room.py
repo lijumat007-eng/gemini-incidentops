@@ -51,7 +51,7 @@ class VoiceWarRoomBridge:
     def build_system_instruction(
         self,
         incident: IncidentRecord,
-        language_hint: str = "hi-en",
+        language_hint: str = "en-IN",
         remedies: dict[str, str] | None = None,
         participants: list[str] | None = None,
         data_sources: str = "",
@@ -218,7 +218,7 @@ class VoiceWarRoomBridge:
         intent: dict[str, Any],
         audit_rows: list[dict[str, Any]],
         started_at: float,
-        language_hint: str = "hi-en",
+        language_hint: str = "en-IN",
         audit_table: str = "the audit table",
     ) -> VoiceTranscriptTurn:
         if intent["wants_audit_check"]:
@@ -296,7 +296,7 @@ class VoiceWarRoomBridge:
         incident: IncidentRecord,
         audit_rows: list[dict[str, Any]],
         started_at: float,
-        language_hint: str = "hi-en",
+        language_hint: str = "en-IN",
         audit_table: str = "the audit table",
     ) -> VoiceTranscriptTurn:
         """The reply after the project's audit check: what the row says and the updated diagnosis. Built from

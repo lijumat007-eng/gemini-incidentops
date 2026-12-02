@@ -36,6 +36,18 @@ def _is_live(db: DatabaseConfig) -> bool:
     return is_url(resolve_dsn(db.dsn_env))
 
 
+def demo_business_date(project: ProjectConfig | None) -> str:
+    """Business date for a built-in Demo incident: today when the project has a live database (its scenarios
+    break today's data), else the date of the sample audit rows seeded in IncidentOps's offline mirror."""
+    from datetime import date
+
+    from app.store.database import SAMPLE_BUSINESS_DATE
+
+    if project and any(_is_live(db) for db in project.databases):
+        return date.today().isoformat()
+    return SAMPLE_BUSINESS_DATE
+
+
 def _dialect(db: DatabaseConfig) -> str:
     return guardrail_dialect(db.driver, resolve_dsn(db.dsn_env)) if _is_live(db) else "sqlite"
 

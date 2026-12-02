@@ -15,7 +15,7 @@ from google.adk.runners import Runner
 
 from app.adk.callbacks import ModelArmorGuard
 from app.adk.context_scoper import ContextScoper
-from app.tools.data_access import ProjectDataAccess
+from app.tools.data_access import ProjectDataAccess, demo_business_date
 from app.adk.grounding import ProjectGroundingLoader
 from app.adk.state_store import IncidentStateStore
 from app.agents.gemini_clients import GeminiAgentSuite, audit_row_is_clean
@@ -414,7 +414,7 @@ class IncidentWorkflowGraph:
         return self.prepare_intake(
             idempotency_key=str(given.get("idempotency_key") or f"devui-{uuid.uuid4().hex[:8]}"),
             job_id=str(given.get("job_id") or "AUTOSYS_EOD_SETTLEMENT"),
-            business_date=str(given.get("business_date") or "2026-11-26"),
+            business_date=str(given.get("business_date") or demo_business_date(self.registry.get_project("settlement-batch"))),
             service_name=str(given.get("service_name") or "settlement-batch-service"),
             title=str(given.get("title") or description.splitlines()[0][:120]),
             description=description,
@@ -795,7 +795,7 @@ class IncidentWorkflowGraph:
         incident_id: str,
         speaker: str,
         text: str,
-        language_hint: str = "hi-en",
+        language_hint: str = "en-IN",
         latency_ms: int = 580,
         speaker_name: str = "",
     ) -> tuple[IncidentRecord, VoiceTranscriptTurn]:
@@ -1323,7 +1323,7 @@ class IncidentWorkflowGraph:
             return await self._request_proposal(incident, actor="gemini-3.8-live")
 
     async def record_spoken_transcript(
-        self, incident_id: str, speaker: str, text: str, language_hint: str = "ml-en", speaker_name: str = "",
+        self, incident_id: str, speaker: str, text: str, language_hint: str = "en-IN", speaker_name: str = "",
         channel: str = "spoken",
     ) -> IncidentRecord:
         """Persist a finished Gemini Live transcription (user speech or the assistant's spoken reply)."""

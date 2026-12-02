@@ -155,3 +155,29 @@ def test_simulated_pull_request_is_labelled(client):
     done = client.post(f"/api/incidents/{inc['id']}/approve", json={"approver": "Anna"}).json()
     ex = done["execution"]
     assert "(simulated: GIT_PR_MODE=mock" in ex["action_summary"] and ex["pr_url"].startswith("mock://")
+
+
+# ------------------------------------------------------------------ demo business date
+
+def test_demo_and_manual_incidents_use_a_date_with_data(client, monkeypatch):
+    from datetime import date
+
+    from app.store.database import SAMPLE_BUSINESS_DATE
+    from app.tools import data_access
+
+    # Offline (no live project database): the date of the seeded sample audit rows.
+    assert client.post("/api/demo/trigger").json()["business_date"] == SAMPLE_BUSINESS_DATE
+    # A live project database: today, the day the Postgres scenarios break.
+    monkeypatch.setattr(data_access, "_is_live", lambda db: True)
+    assert client.post("/api/demo/trigger").json()["business_date"] == date.today().isoformat()
+    # A manual incident with no date: today.
+    inc = client.post("/api/incidents/custom", json={"title": "Job failed", "description": "exit 1"}).json()
+    assert inc["business_date"] == date.today().isoformat()
+
+
+def test_war_room_starts_in_english(client):
+    inc = client.post("/api/demo/trigger").json()
+    from conftest import recv
+
+    with client.websocket_connect(f"/ws/voice/{inc['id']}") as ws:
+        assert recv(ws)["language_hint"] == "en-IN"

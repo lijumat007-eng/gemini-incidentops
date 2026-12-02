@@ -6,6 +6,10 @@ from typing import Any
 from app.models import AuditEvent, IncidentRecord, LearningCard, utc_now
 
 
+
+# Business date of the sample audit rows seeded below (offline mode, no live project database).
+SAMPLE_BUSINESS_DATE = "2026-11-26"
+
 class IncidentStore:
     """
     SQLite-backed read model, audit view, and seeded diagnostic data.
@@ -148,7 +152,7 @@ class IncidentStore:
                     [
                         (
                             "AUTOSYS_EOD_SETTLEMENT",
-                            "2026-11-26",
+                            SAMPLE_BUSINESS_DATE,
                             "SETTLEMENT_LEDGER_V2",
                             "MISSING_TABLE_MAPPING",
                             "2026-11-25T23:45:00Z",
@@ -166,7 +170,7 @@ class IncidentStore:
                         ),
                         (
                             "AUTOSYS_FX_RECON",
-                            "2026-11-26",
+                            SAMPLE_BUSINESS_DATE,
                             "FX_RATES_DAILY",
                             "OK",
                             "2026-11-26T01:10:00Z",
@@ -255,7 +259,7 @@ class IncidentStore:
                     """,
                     (
                         "AIRFLOW_DW_DAILY",
-                        "2026-11-26",
+                        SAMPLE_BUSINESS_DATE,
                         "PROD_ANALYTICS_WH",
                         "WAREHOUSE_SATURATED",
                         412,
