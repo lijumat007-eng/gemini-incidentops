@@ -124,7 +124,7 @@ grounding:
         acl_scope: "itsm-read"
   rag:
     enabled: true
-    datastore_id: "ds-settlement-runbooks-v1"
+    datastore_id: "ds-settlement-runbooks-v1_1796298494487"
     top_k: 3
   mcp_servers:
     - name: servicenow-mcp

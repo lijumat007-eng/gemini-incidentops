@@ -503,37 +503,71 @@ class IncidentWorkflowGraph:
         return [r.model_dump(mode="json") for r in refs]
 
     async def _wf_scope(self, ctx: Any, node_input: Any) -> dict[str, Any]:
-        """Join point of the parallel evidence fan-out: order, scope and budget the evidence."""
+        """Join point of the parallel evidence fan-out: run row checks, query grounded datastore for the
+        classified family + failing rows, and budget all evidence."""
         incident = self._load(ctx)
         project_cfg, _ = self._remediation(incident.project_id)
         gathered = node_input or {}
-        raw = [
+        logs_and_deploys = [
             EvidenceReference.model_validate(item)
-            for key in ("fetch_logs", "fetch_deploys", "fetch_runbooks")
+            for key in ("fetch_logs", "fetch_deploys")
             for item in (gathered.get(key) or [])
         ]
+        fallback_runbooks = [
+            EvidenceReference.model_validate(item)
+            for item in (gathered.get("fetch_runbooks") or [])
+        ]
+        # Run automatic SQL data checks first so row anomalies (e.g. duplicate_file_loads) can scope RAG.
+        checks = self.data.run_data_checks(project_cfg, incident.job_id, incident.business_date)
+        context = self.data.run_context_queries(project_cfg, incident.job_id, incident.business_date)
+        failed_checks = [c for c in checks if c.title.startswith("Data check FAILED")]
+
+        rag_refs: list[EvidenceReference] = []
+        rag_meta: dict[str, Any] = {}
         if project_cfg:
-            # (The configured knowledge sources are described in context_budget["grounding"], not passed off as
-            # evidence: nothing is searched there yet.)
+            rag_refs, rag_meta = await self.grounding_loader.search_datastore(
+                project_cfg,
+                self.settings,
+                triage=incident.triage,
+                failed_checks=failed_checks,
+                job_id=incident.job_id,
+            )
+            raw = [*logs_and_deploys, *rag_refs, *fallback_runbooks]
             scoped = self.scoper.build_scoped_context(project_cfg, incident.triage, raw)
             incident.evidence = scoped.scoped_evidence
+            grounding_info = self.grounding_loader.describe_active_grounding(project_cfg)
+            if rag_meta:
+                grounding_info["datastore_search"] = rag_meta
             incident.context_budget = {
                 "total_chars": scoped.total_chars,
                 "budget_chars": scoped.budget_chars,
                 "dropped_evidence_count": scoped.dropped_evidence_count,
                 "allowed_tables": scoped.allowed_tables,
-                "grounding": self.grounding_loader.describe_active_grounding(project_cfg),
+                "grounding": grounding_info,
             }
         else:
-            incident.evidence = raw
-        # The project's automatic data-quality checks, on the application's own database (small; never dropped).
-        checks = self.data.run_data_checks(project_cfg, incident.job_id, incident.business_date)
-        # Live context from the application (e.g. the job's status and last runs in the scheduler).
-        context = self.data.run_context_queries(project_cfg, incident.job_id, incident.business_date)
+            incident.evidence = [*logs_and_deploys, *fallback_runbooks]
         incident.evidence = [*checks, *context, *incident.evidence]
         await self._save(incident)
-        return {"evidence_count": len(incident.evidence), "data_checks_failed": sum(
-            1 for c in checks if c.title.startswith("Data check FAILED"))}
+        if rag_meta.get("query"):
+            await self._audit(
+                incident.id,
+                "03_ANALYZE",
+                "vertex-search-rag",
+                "rag_datastore_queried",
+                {
+                    "datastore_id": rag_meta.get("datastore_id"),
+                    "query": rag_meta.get("query"),
+                    "hits": rag_meta.get("hits", 0),
+                    "docs": [d.get("title") for d in rag_meta.get("docs", [])],
+                    **({"error": rag_meta["error"]} if rag_meta.get("error") else {}),
+                },
+            )
+        return {
+            "evidence_count": len(incident.evidence),
+            "data_checks_failed": len(failed_checks),
+            "rag_hits": len(rag_refs),
+        }
 
     async def _wf_rca(self, ctx: Any) -> Event:
         incident = self._load(ctx)

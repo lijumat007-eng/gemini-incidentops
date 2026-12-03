@@ -49,7 +49,7 @@ class ContextScoper:
             if ev.source_type == "log" and len(snippet) > self.budgets.max_log_chars:
                 snippet = snippet[: self.budgets.max_log_chars] + "\n...[truncated by ContextScoper]"
 
-            if ev.source_type in {"runbook", "learning_card"}:
+            if ev.source_type in {"runbook", "learning_card", "datastore_rag"}:
                 if rag_count >= self.budgets.max_rag_chunks:
                     dropped += 1
                     continue

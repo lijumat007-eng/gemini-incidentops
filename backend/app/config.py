@@ -40,6 +40,9 @@ class Settings(BaseSettings):
     gemini_live_vad_end_sensitivity: str = "high"  # "low" | "high" | ""; high = ends the turn sooner
     gemini_live_vad_silence_ms: int = 700  # silence that ends a spoken turn (0 = model default)
     decisions_api_profile: str = "decision-1"
+    # Vertex AI Search (Discovery Engine) unstructured datastore grounding
+    vertex_search_location: str = "global"  # "global" | "us" | "eu"
+    rag_datastore_id: str = ""  # optional override for project YAML grounding.rag.datastore_id
     # Text agents (triage, RCA, remedy): a call that takes longer is abandoned and the safe fallback is used.
     gemini_call_timeout_sec: int = 120
 

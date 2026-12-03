@@ -126,6 +126,7 @@ function describeEvent(ev) {
     case "classified": return `Classified as ${humanize(d.incident_family)} (${Math.round((d.confidence || 0) * 100)}% sure)`;
     case "escalated_to_human": return `Sent to a person — ${d.in_scope === false ? "outside known scope" : "low confidence"}`;
     case "initial_rca": return `First diagnosis ready from ${d.evidence_count} pieces of evidence`;
+    case "rag_datastore_queried": return `Grounded on Data Store (${d.datastore_id}): ${d.hits || 0} business-rule match${d.hits === 1 ? "" : "es"}`;
     case "initial_rca_auto_clear": return `Diagnosis clear from ${d.evidence_count} pieces of evidence — discussion skipped`;
     case "voice_bridge_opened": return "War Room opened";
     case "war_room_requested": return "War Room reopened";
@@ -717,7 +718,7 @@ function Diagnosis({ incident }) {
             {evidence.map((e) => (
               <li key={e.source_id}>
                 <div>{e.title}</div>
-                <div className="src">{humanize(e.source_type)} · {e.source_id}</div>
+                <div className="src">{humanize(e.source_type)} · {e.source_id}{e.citation_url && e.citation_url.startsWith("gs://") ? ` · ${e.citation_url}` : ""}</div>
                 <div className="small" style={{ color: "var(--text-2)", whiteSpace: "pre-wrap", marginTop: 2 }}>{e.snippet}</div>
               </li>
             ))}

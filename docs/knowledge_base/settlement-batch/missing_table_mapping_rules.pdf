@@ -1,0 +1,93 @@
+%PDF-1.4
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R /F2 5 0 R >> >> /Contents 6 0 R >>
+endobj
+4 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>
+endobj
+6 0 obj
+<< /Length 1719 >>
+stream
+BT
+/F2 14 Tf
+50 760 Td
+(Settlement Batch Business Logic: Target Table Mapping & Registry Contracts) Tj
+0 -24 Td
+/F2 11 Tf
+(1. Scope & Incident Classification) Tj
+0 -15 Td
+/F1 10 Tf
+(Applies to project settlement-batch when classified as missing_table_mapping or) Tj
+0 -13 Td
+(batch_failure with AutoSys exit code 127 and BATCH_RUN_AUDIT error_code = ERR_MAP_404.) Tj
+0 -13 Td
+0 -5 Td
+0 -6 Td
+/F2 11 Tf
+(2. Verification Rules \(BATCH_TABLE_REGISTRY & Recent Deploys\)) Tj
+0 -15 Td
+/F1 10 Tf
+(Inspect BATCH_RUN_AUDIT for target_table and compare against BATCH_TABLE_REGISTRY where) Tj
+0 -13 Td
+(job_id matches and enabled = TRUE.) Tj
+0 -13 Td
+0 -5 Td
+(Verify recent deployment history \(e.g., release v2.14.0 migrating settlement target from) Tj
+0 -13 Td
+(SETTLEMENT_LEDGER_V1 to PROD_FINANCE.SETTLEMENT_LEDGER_V2\).) Tj
+0 -13 Td
+0 -5 Td
+0 -6 Td
+/F2 11 Tf
+(3. Approved Remediation Business Rule \(db_config_fix vs code_fix_pr\)) Tj
+0 -15 Td
+/F1 10 Tf
+(When live Postgres scheduler mode is active and only the operational registry row is) Tj
+0 -13 Td
+(missing or disabled, recommend db_config_fix after HITL approval to restore) Tj
+0 -13 Td
+(BATCH_TABLE_REGISTRY \(SETTLEMENT_LEDGER_V2, PROD_FINANCE, enabled = TRUE\) and rerun.) Tj
+0 -13 Td
+0 -5 Td
+(When Git repository YAML config/batch_table_registry.yaml must also be updated or no) Tj
+0 -13 Td
+(live DB write path exists, propose code_fix_pr with yaml_registry sandbox dry-run.) Tj
+0 -13 Td
+0 -5 Td
+0 -6 Td
+/F2 11 Tf
+(4. Post-Check Criteria) Tj
+0 -15 Td
+/F1 10 Tf
+(Mandatory post-check: BATCH_TABLE_REGISTRY has an enabled row for job_id, rerun exits 0,) Tj
+0 -13 Td
+(and BATCH_RUN_AUDIT shows mapping_status = OK with rows_loaded > 0.) Tj
+0 -13 Td
+0 -5 Td
+0 -6 Td
+ET
+endstream
+endobj
+xref
+0 7
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000115 00000 n 
+0000000251 00000 n 
+0000000321 00000 n 
+0000000396 00000 n 
+trailer
+<< /Size 7 /Root 1 0 R >>
+startxref
+2167
+%%EOF

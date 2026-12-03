@@ -1,0 +1,107 @@
+%PDF-1.4
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R /F2 5 0 R >> >> /Contents 6 0 R >>
+endobj
+4 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>
+endobj
+6 0 obj
+<< /Length 2305 >>
+stream
+BT
+/F2 14 Tf
+50 760 Td
+(Settlement Batch Business Logic: Duplicate Data Load & Control Totals) Tj
+0 -24 Td
+/F2 11 Tf
+(1. Scope & Incident Classification) Tj
+0 -15 Td
+/F1 10 Tf
+(Applies to project settlement-batch \(AUTOSYS_EOD_SETTLEMENT\) when classified as) Tj
+0 -13 Td
+(duplicate_data_load or batch_failure with exit code 2 \(CTRL_TOTAL_MISMATCH\) or when) Tj
+0 -13 Td
+(data_check duplicate_file_loads detects duplicate ACTIVE rows in UPSTREAM_FILES.) Tj
+0 -13 Td
+0 -5 Td
+0 -6 Td
+/F2 11 Tf
+(2. Root-Cause Verification Rules \(UPSTREAM_FILES & TRANSACTIONS\)) Tj
+0 -15 Td
+/F1 10 Tf
+(Query UPSTREAM_FILES grouped by file_name and checksum for the incident business_date) Tj
+0 -13 Td
+(where status = 'ACTIVE'. A file loaded more than once inflates branch transaction totals) Tj
+0 -13 Td
+(and trips the manifest control-total reconciliation check.) Tj
+0 -13 Td
+0 -5 Td
+(Confirm both the original and duplicate load_id have identical file_name, checksum, and) Tj
+0 -13 Td
+(record_count, and verify associated rows exist in TRANSACTIONS with status POSTED.) Tj
+0 -13 Td
+0 -5 Td
+0 -6 Td
+/F2 11 Tf
+(3. Approved Remediation Business Rule \(reverse_duplicate_load\)) Tj
+0 -15 Td
+/F1 10 Tf
+(NEVER delete ledger or transaction history directly and NEVER use force_success when) Tj
+0 -13 Td
+(BATCH_RUN_AUDIT shows mapping_status = CONTROL_TOTAL_MISMATCH.) Tj
+0 -13 Td
+0 -5 Td
+(Keep the earliest chronological ingestion \(lowest load_id / earliest received_at\)) Tj
+0 -13 Td
+(ACTIVE. Mark all subsequent duplicate load_id rows in UPSTREAM_FILES and their) Tj
+0 -13 Td
+(corresponding TRANSACTIONS rows as status = 'REVERSED' with incident_id audit tag.) Tj
+0 -13 Td
+0 -5 Td
+(After reversing duplicate loads, trigger AUTOSYS_EOD_SETTLEMENT re-run via) Tj
+0 -13 Td
+(simulate_job_run so settlement settles only valid ACTIVE rows into SETTLEMENT_LEDGER_V2.) Tj
+0 -13 Td
+0 -5 Td
+0 -6 Td
+/F2 11 Tf
+(4. Escalation & Post-Check Criteria) Tj
+0 -15 Td
+/F1 10 Tf
+(Escalate to human DBA/Operations if duplicate rows have DIFFERENT checksums) Tj
+0 -13 Td
+(\(partial/corrupt retransmission rather than idempotent replay\).) Tj
+0 -13 Td
+0 -5 Td
+(Mandatory post-check: AUTOSYS_JOB_STATUS = SUCCESS, BATCH_RUN_AUDIT mapping_status = OK,) Tj
+0 -13 Td
+(and data_check duplicate_file_loads returns 0 rows.) Tj
+0 -13 Td
+0 -5 Td
+0 -6 Td
+ET
+endstream
+endobj
+xref
+0 7
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000115 00000 n 
+0000000251 00000 n 
+0000000321 00000 n 
+0000000396 00000 n 
+trailer
+<< /Size 7 /Root 1 0 R >>
+startxref
+2753
+%%EOF

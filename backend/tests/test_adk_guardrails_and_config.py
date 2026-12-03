@@ -137,3 +137,164 @@ def test_build_native_adk_agent_and_evalset(tmp_path, config_dir):
     assert save_res.json()["project_id"] == "payments-core"
     yaml_file = config_dir / "projects" / "payments-core.yaml"
     assert yaml_file.exists()
+
+
+def test_generated_business_logic_pdfs_exist():
+    kb_dir = Path(__file__).resolve().parents[2] / "docs" / "knowledge_base" / "settlement-batch"
+    expected = [
+        "duplicate_data_load_rules.pdf",
+        "missing_table_mapping_rules.pdf",
+        "environmental_transient_rules.pdf",
+    ]
+    for name in expected:
+        raw = (kb_dir / name).read_bytes()
+        assert raw.startswith(b"%PDF-1.4") and raw.rstrip().endswith(b"%%EOF")
+
+
+def test_vertex_search_datastore_scoped_by_classifier_and_duplicate_rows():
+    import asyncio
+    import httpx
+    from app.adk.grounding import ProjectGroundingLoader
+    from app.config import Settings
+
+    registry = ProjectRegistry()
+    proj = registry.get_project("settlement-batch")
+    loader = ProjectGroundingLoader()
+    captured: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["url"] = str(request.url)
+        captured["body"] = json.loads(request.content.decode("utf-8"))
+        return httpx.Response(
+            200,
+            json={
+                "results": [
+                    {
+                        "document": {
+                            "name": "projects/p/locations/global/collections/default_collection/dataStores/ds/branches/0/documents/d1",
+                            "derivedStructData": {
+                                "title": "duplicate_data_load_rules.pdf",
+                                "link": "gs://incidentops-kb/settlement-batch/duplicate_data_load_rules.pdf",
+                                "extractive_segments": [
+                                    {"content": "Keep <b>earliest</b> load_id ACTIVE and reverse duplicate rows via reverse_duplicate_load."}
+                                ],
+                            },
+                        }
+                    },
+                    {
+                        "document": {
+                            "name": "projects/p/locations/global/collections/default_collection/dataStores/ds/branches/0/documents/d2",
+                            "derivedStructData": {
+                                "title": "environmental_transient_rules.pdf",
+                                "link": "gs://incidentops-kb/settlement-batch/environmental_transient_rules.pdf",
+                                "snippets": [{"snippet": "Check agent heartbeat before force_success."}],
+                            },
+                        }
+                    },
+                ]
+            },
+        )
+
+    triage = TriageResult(
+        incident_family="batch_failure",
+        affected_service="settlement-batch-service",
+        owner_team="batch-platform-sre",
+        severity="P1",
+        confidence=0.95,
+        routed_subagent="batch_failure_agent",
+        rationale="control total mismatch",
+    )
+    failed_check = EvidenceReference(
+        source_id="DQ-duplicate_file_loads-2026-12-02",
+        source_type="data_check",
+        title="Data check FAILED: duplicate_file_loads",
+        snippet="file_name=TXN_20261202_B02.csv, loads=2, first_load_id=14, last_load_id=17",
+    )
+    settings = Settings(gemini_mode="adc", gcp_project_id="gemini-inc-ops-hackathon")
+    refs, meta = asyncio.run(
+        loader.search_datastore(
+            proj,
+            settings,
+            triage=triage,
+            failed_checks=[failed_check],
+            job_id="AUTOSYS_EOD_SETTLEMENT",
+            transport=httpx.MockTransport(handler),
+        )
+    )
+    assert "ds-settlement-runbooks-v1" in str(captured["url"])
+    assert "/servingConfigs/default_search:search" in str(captured["url"])
+    sent_query = captured["body"]["query"]
+    assert "duplicate_file_loads" in sent_query and "reverse_duplicate" in sent_query
+    # Unrelated environmental PDF is filtered out when duplicate-row context is active.
+    assert len(refs) == 1
+    assert refs[0].source_type == "datastore_rag"
+    assert "duplicate_data_load_rules.pdf" in refs[0].title
+    assert refs[0].citation_url == "gs://incidentops-kb/settlement-batch/duplicate_data_load_rules.pdf"
+    assert "<b>" not in refs[0].snippet
+    assert meta["hits"] == 1
+
+    # Graceful fallback on HTTP 404/403 (datastore not yet created in GCP).
+    err_refs, err_meta = asyncio.run(
+        loader.search_datastore(
+            proj,
+            settings,
+            triage=triage,
+            failed_checks=[failed_check],
+            job_id="AUTOSYS_EOD_SETTLEMENT",
+            transport=httpx.MockTransport(lambda _req: httpx.Response(404, text="DataStore not found")),
+        )
+    )
+    assert err_refs == []
+    assert err_meta["error"] == "HTTP 404"
+
+
+def test_context_scoper_budgets_datastore_rag_chunks():
+    registry = ProjectRegistry()
+    proj = registry.get_project("settlement-batch")
+    scoper = ContextScoper(ContextBudgets(max_log_chars=100, max_rag_chunks=1, max_total_prompt_chars=500))
+    triage = TriageResult(
+        incident_family="duplicate_data_load",
+        affected_service="settlement-batch-service",
+        owner_team="batch-platform-sre",
+        severity="P1",
+        confidence=0.95,
+        routed_subagent="batch-rca-argon",
+        rationale="dup",
+    )
+    raw = [
+        EvidenceReference(source_id="DS-01-dup", source_type="datastore_rag", title="Dup rules", snippet="Reverse dup"),
+        EvidenceReference(source_id="RB-01", source_type="runbook", title="Static RB", snippet="Runbook fallback"),
+    ]
+    scoped = scoper.build_scoped_context(proj, triage, raw)
+    assert [e.source_id for e in scoped.scoped_evidence] == ["DS-01-dup"]
+    assert scoped.dropped_evidence_count == 1
+
+
+def test_workflow_scope_emits_rag_datastore_evidence_and_audit(tmp_path, config_dir, monkeypatch):
+    db_file = str(tmp_path / "wf_rag.db")
+    app = create_app(custom_db_path=db_file, config_dir=config_dir)
+
+    async def fake_search(project, settings, *, triage=None, failed_checks=None, job_id="", transport=None):
+        ref = EvidenceReference(
+            source_id="DS-01-duplicate_data_load_rules",
+            source_type="datastore_rag",
+            title="Grounded Business Logic: duplicate_data_load_rules.pdf",
+            snippet="Reverse later duplicate load_id copies cleanly.",
+            citation_url="gs://incidentops-kb/settlement-batch/duplicate_data_load_rules.pdf",
+            version="gcs-rag",
+        )
+        return [ref], {
+            "enabled": True,
+            "datastore_id": "ds-settlement-runbooks-v1",
+            "query": "settlement-batch AUTOSYS_EOD_SETTLEMENT duplicate_file_loads",
+            "hits": 1,
+            "docs": [{"source_id": ref.source_id, "title": ref.title, "uri": ref.citation_url}],
+        }
+
+    monkeypatch.setattr(app.state.graph.grounding_loader, "search_datastore", fake_search)
+    with TestClient(app) as client:
+        inc = client.post("/api/demo/trigger").json()
+        assert any(e["source_type"] == "datastore_rag" for e in inc["evidence"])
+        assert inc["context_budget"]["grounding"]["datastore_search"]["hits"] == 1
+        audit = client.get(f"/api/incidents/{inc['id']}/audit").json()
+        assert any(a["action"] == "rag_datastore_queried" and a["details"]["hits"] == 1 for a in audit)
