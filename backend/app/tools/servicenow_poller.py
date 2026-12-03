@@ -14,6 +14,7 @@ import logging
 from typing import Any, Awaitable, Callable
 
 from app.tools.alert_mapping import AlertMappingError, AlertSourceConfig, get_path
+from app.tools.servicenow_adapter import format_servicenow_error
 
 logger = logging.getLogger(__name__)
 
@@ -68,12 +69,29 @@ class ServiceNowPoller:
                 results.append({"ticket": number, "error": f"{type(exc).__name__}: {exc}"})
         return results
 
+    async def _fetch_and_ingest(
+        self, query: str, fields: list[str], limit: int, *, history: bool = False
+    ) -> list[dict[str, Any]]:
+        try:
+            records = await self.adapter.query_incidents(query, fields, limit)
+            if history:
+                finished = [r for r in records if str(get_path(r, "state") or "").strip() in _FINISHED_STATES]
+                active = [r for r in reversed(records) if str(get_path(r, "state") or "").strip() not in _FINISHED_STATES]
+                records = [*finished, *active]
+            results = await self._ingest_records(records)
+            if history:
+                self._history_synced = True
+            self.last_error = ""
+            return results
+        except Exception as exc:
+            self.last_error = format_servicenow_error(exc)
+            raise
+
     async def poll_once(self) -> list[dict[str, Any]]:
         """One poll for new tickets. Returns what happened to each ticket found."""
         async with self._lock:
             poll = self.source.poll
-            records = await self.adapter.query_incidents(poll.query, poll.fields, poll.limit)
-            return await self._ingest_records(records)
+            return await self._fetch_and_ingest(poll.query, poll.fields, poll.limit)
 
     async def sync_history(self) -> list[dict[str, Any]]:
         """Import historical and in-flight tickets assigned to our group across all states."""
@@ -85,13 +103,7 @@ class ServiceNowPoller:
             if not query:
                 return []
             fields = list(dict.fromkeys([*poll.fields, *_HISTORY_EXTRA_FIELDS]))
-            records = await self.adapter.query_incidents(query, fields, poll.history_limit)
-            # Import resolved history first (fast, no LLM calls), then chronological open tickets.
-            finished = [r for r in records if str(get_path(r, "state") or "").strip() in _FINISHED_STATES]
-            active = [r for r in reversed(records) if str(get_path(r, "state") or "").strip() not in _FINISHED_STATES]
-            results = await self._ingest_records([*finished, *active])
-            self._history_synced = True
-            return results
+            return await self._fetch_and_ingest(query, fields, poll.history_limit, history=True)
 
     async def _run(self) -> None:
         while True:
@@ -110,7 +122,7 @@ class ServiceNowPoller:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                self.last_error = f"{type(exc).__name__}: {exc}"
+                self.last_error = format_servicenow_error(exc)
                 logger.warning("ServiceNow poll failed: %s", self.last_error)
             await asyncio.sleep(max(5, self.source.poll.interval_sec))
 

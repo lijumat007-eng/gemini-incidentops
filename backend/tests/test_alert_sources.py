@@ -244,3 +244,61 @@ def test_pdi_history_runs_before_showcase_seed_so_demo_is_skipped(tmp_path, monk
         nums = {i.get("servicenow_number") for i in incs}
         assert nums == {"INC0010086", "INC0010082"}
         assert not any(i["id"].startswith("INCOPS-DEMO-") for i in incs)
+
+
+def test_pdi_unreachable_on_boot_surfaces_error_and_clears_on_recovery(tmp_path, monkeypatch, config_dir):
+    import httpx
+    from fastapi.testclient import TestClient
+    from app.main import create_app
+    from app.tools.servicenow_adapter import ServiceNowAdapter
+
+    fail_pdi = True
+
+    async def flaky_query(self, query, fields, limit):
+        if fail_pdi:
+            raise httpx.ConnectTimeout("connect timed out")
+        return []
+
+    monkeypatch.setattr(ServiceNowAdapter, "query_incidents", flaky_query)
+    monkeypatch.setattr(ServiceNowAdapter, "get_tickets", lambda self, ids: asyncio.sleep(0, []))
+    monkeypatch.setattr(settings, "servicenow_mode", "pdi")
+    monkeypatch.setattr(settings, "servicenow_instance_url", "https://dev1.service-now.com")
+    monkeypatch.setattr(settings, "servicenow_user", "incidentops.integration")
+    monkeypatch.setattr(settings, "servicenow_password", "pw")
+
+    with TestClient(create_app(custom_db_path=str(tmp_path / "pdi_down.db"), config_dir=config_dir)) as c:
+        proj = c.get("/api/projects").json()
+        assert "timed out" in proj["servicenow_error"]
+        assert proj["servicenow_instance_url"] == "https://dev1.service-now.com"
+        assert c.get("/api/health").json()["servicenow_error"] == proj["servicenow_error"]
+        poll_fail = c.post("/api/servicenow/poll")
+        assert poll_fail.status_code == 502 and "timed out" in poll_fail.json()["detail"]
+
+        fail_pdi = False
+        poll_ok = c.post("/api/servicenow/poll")
+        assert poll_ok.status_code == 200
+        assert c.get("/api/projects").json()["servicenow_error"] is None
+
+
+def test_demo_trigger_returns_503_when_pdi_unreachable(tmp_path, monkeypatch, config_dir):
+    import httpx
+    from fastapi.testclient import TestClient
+    from app.main import create_app
+    from app.tools.servicenow_adapter import ServiceNowAdapter
+
+    async def timeout_create(self, *args, **kwargs):
+        req = httpx.Request("POST", "https://dev1.service-now.com/api/now/table/incident")
+        raise httpx.ConnectTimeout("connect timed out", request=req)
+
+    monkeypatch.setattr(ServiceNowAdapter, "query_incidents", lambda *a, **k: asyncio.sleep(0, []))
+    monkeypatch.setattr(ServiceNowAdapter, "get_tickets", lambda self, ids: asyncio.sleep(0, []))
+    monkeypatch.setattr(ServiceNowAdapter, "create_or_link_incident", timeout_create)
+    monkeypatch.setattr(settings, "servicenow_mode", "pdi")
+    monkeypatch.setattr(settings, "servicenow_instance_url", "https://dev1.service-now.com")
+    monkeypatch.setattr(settings, "servicenow_user", "incidentops.integration")
+    monkeypatch.setattr(settings, "servicenow_password", "pw")
+
+    with TestClient(create_app(custom_db_path=str(tmp_path / "pdi_intake_down.db"), config_dir=config_dir)) as c:
+        resp = c.post("/api/demo/trigger")
+        assert resp.status_code == 503
+        assert "hibernating" in resp.json()["detail"]

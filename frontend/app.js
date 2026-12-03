@@ -321,7 +321,7 @@ function NewIncidentModal({ projects, activeProjectId, onClose, onCreated }) {
    Dashboard
    ===================================================================== */
 
-function Dashboard({ incidents, activeProjectId, projects, onOpen, onNew, onDemo }) {
+function Dashboard({ incidents, activeProjectId, projects, onOpen, onNew, onDemo, servicenowError, servicenowUrl }) {
   const [view, setView] = useState("open");      // open | resolved | all
   const [focus, setFocus] = useState(null);      // approval | discussion | person | null
 
@@ -362,6 +362,17 @@ function Dashboard({ incidents, activeProjectId, projects, onOpen, onNew, onDemo
           ))}
         </div>
       </div>
+
+      {servicenowError && (
+        <div className="warn-box" role="status">
+          <span>
+            <strong>ServiceNow PDI unavailable:</strong> {servicenowError} Retrying automatically.
+          </span>
+          {servicenowUrl && (
+            <a className="btn btn-sm" href={servicenowUrl} target="_blank" rel="noreferrer">Open PDI to wake</a>
+          )}
+        </div>
+      )}
 
       {chips.length > 0 ? (
         <div className="attention">
@@ -1744,6 +1755,8 @@ function AdminPage({ projects, onSaved, onBack }) {
 function App() {
   const [projects, setProjects] = useState([]);
   const [servicenowLive, setServicenowLive] = useState(false);
+  const [servicenowError, setServicenowError] = useState(null);
+  const [servicenowUrl, setServicenowUrl] = useState(null);
   const [activeProjectId, setActiveProjectId] = useState(readStore("incidentops_project", "ALL"));
   const [incidents, setIncidents] = useState([]);
   const [learningCards, setLearningCards] = useState([]);
@@ -1768,6 +1781,8 @@ function App() {
       ]);
       setProjects(projData.projects || []);
       setServicenowLive(!!projData.servicenow_live);
+      setServicenowError(projData.servicenow_error || null);
+      setServicenowUrl(projData.servicenow_instance_url || null);
       setIncidents(incs);
       setLearningCards(cards);
     } catch (err) {
@@ -1835,7 +1850,16 @@ function App() {
       </header>
 
       {route.page === "dashboard" && (
-        <Dashboard incidents={visible} activeProjectId={activeProjectId} projects={projects} onOpen={openIncident} onNew={() => setNewOpen(true)} onDemo={triggerDemo} />
+        <Dashboard
+          incidents={visible}
+          activeProjectId={activeProjectId}
+          projects={projects}
+          onOpen={openIncident}
+          onNew={() => setNewOpen(true)}
+          onDemo={triggerDemo}
+          servicenowError={servicenowError}
+          servicenowUrl={servicenowUrl}
+        />
       )}
 
       {route.page === "admin" && (

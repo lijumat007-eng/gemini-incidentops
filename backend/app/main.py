@@ -11,6 +11,7 @@ from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, WebSoc
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
+import httpx
 from pydantic import BaseModel
 
 from app.agents.gemini_clients import GeminiAgentSuite
@@ -27,7 +28,7 @@ from app.store.database import IncidentStore
 from app.tools.data_access import demo_business_date
 from app.tools.diagnostics import DiagnosticsTool
 from app.tools.email_and_pr import EmailAndPRAdapter, approve_label
-from app.tools.servicenow_adapter import ServiceNowAdapter
+from app.tools.servicenow_adapter import ServiceNowAdapter, format_servicenow_error
 from app.workflow.incident_graph import IncidentWorkflowGraph, _parse_sn_timestamp
 
 logger = logging.getLogger("incidentops")
@@ -131,6 +132,12 @@ def create_app(custom_db_path: str | None = None, config_dir: str | Path | None 
             raise HTTPException(status_code=409, detail=str(exc))
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
+        except httpx.HTTPError as exc:
+            req_url = str(getattr(getattr(exc, "request", None), "url", "") or "")
+            sn_base = (settings.servicenow_instance_url or "").rstrip("/")
+            if sn_base and sn_base in req_url:
+                raise HTTPException(status_code=503, detail=format_servicenow_error(exc))
+            raise
         except Exception as exc:
             # The Workflow wraps node errors; a failed fix (incident already marked FAILED) is a clean 502.
             cause: BaseException | None = exc
@@ -178,6 +185,8 @@ def create_app(custom_db_path: str | None = None, config_dir: str | Path | None 
             "projects": [p.model_dump() for p in registry.list_projects()],
             "operator_key_required": bool(settings.operator_api_key),
             "servicenow_live": servicenow.is_pdi,  # Demo incidents then open real ServiceNow tickets
+            "servicenow_error": poller.last_error or None,
+            "servicenow_instance_url": settings.servicenow_instance_url if servicenow.is_pdi else None,
         }
 
     @app.get("/api/projects/{project_id}/datasources")
@@ -218,6 +227,7 @@ def create_app(custom_db_path: str | None = None, config_dir: str | Path | None 
         return {
             "status": "ok",
             "servicenow_mode": settings.servicenow_mode,
+            "servicenow_error": poller.last_error or None,
             "gemini_mode": settings.gemini_mode,
             "email_mode": settings.email_mode,
             "live_model": settings.gemini_live_model,
@@ -343,7 +353,7 @@ def create_app(custom_db_path: str | None = None, config_dir: str | Path | None 
             picked = await poller.sync_history() if (history or not poller._history_synced) else await poller.poll_once()
             return {"picked_up": picked, "synced": await graph.sync_from_servicenow(owner_group)}
         except Exception as exc:
-            raise HTTPException(status_code=502, detail=f"ServiceNow poll failed: {type(exc).__name__}: {exc}")
+            raise HTTPException(status_code=502, detail=format_servicenow_error(exc))
 
     @app.post("/api/demo/trigger")
     async def trigger_demo_incident(

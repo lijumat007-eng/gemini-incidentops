@@ -7,6 +7,25 @@ from app.models import utc_now
 from app.store.database import IncidentStore
 
 
+def format_servicenow_error(exc: Exception) -> str:
+    """Turn raw ServiceNow transport/HTTP/HTML failures into a concise, actionable status message."""
+    if isinstance(exc, httpx.TimeoutException):
+        return "ServiceNow PDI timed out (it may be hibernating and waking up)."
+    if isinstance(exc, httpx.ConnectError):
+        return "Could not reach ServiceNow PDI (instance may be offline or waking up)."
+    if isinstance(exc, httpx.HTTPStatusError):
+        code = exc.response.status_code
+        if code in {502, 503, 504}:
+            return f"ServiceNow PDI returned HTTP {code} (waking up or unavailable)."
+        if code in {401, 403}:
+            return f"ServiceNow PDI authentication/access failed (HTTP {code})."
+        return f"ServiceNow PDI returned HTTP {code}."
+    if isinstance(exc, ValueError):
+        return "ServiceNow PDI returned an unexpected response (it may still be waking up)."
+    detail = f"{type(exc).__name__}: {exc}".strip().rstrip(":")
+    return f"ServiceNow PDI error ({detail})."
+
+
 class ServiceNowAdapter:
     """ServiceNow integration supporting both local mock mode and live PDI REST Table API."""
 
