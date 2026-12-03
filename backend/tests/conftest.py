@@ -16,6 +16,7 @@ def _isolated_settings(tmp_path, monkeypatch):
     """Every test runs in mock mode with its own outbox, so nothing is written into the real repo."""
     monkeypatch.setattr(settings, "gemini_mode", "mock")
     monkeypatch.setattr(settings, "email_mode", "mock")
+    monkeypatch.setattr(settings, "seed_showcase_on_empty", False)
     monkeypatch.setattr(settings, "operator_api_key", "")
     monkeypatch.setattr(settings, "email_outbox_dir", str(tmp_path / "outbox"))
     # Never touch a real ServiceNow instance from tests (backend/.env may say SERVICENOW_MODE=pdi).

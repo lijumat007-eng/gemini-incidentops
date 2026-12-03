@@ -320,7 +320,7 @@ function NewIncidentModal({ projects, activeProjectId, onClose, onCreated }) {
    Dashboard
    ===================================================================== */
 
-function Dashboard({ incidents, activeProjectId, projects, onOpen, onNew }) {
+function Dashboard({ incidents, activeProjectId, projects, onOpen, onNew, onDemo }) {
   const [view, setView] = useState("open");      // open | resolved | all
   const [focus, setFocus] = useState(null);      // approval | discussion | person | null
 
@@ -388,7 +388,15 @@ function Dashboard({ incidents, activeProjectId, projects, onOpen, onNew }) {
             {rows.length === 0 && (
               <tr><td colSpan="5" className="empty">
                 {incidents.length === 0
-                  ? <>No incidents{activeProjectId !== "ALL" ? " for this project" : ""} yet. <button className="link-btn" onClick={onNew}>Create one</button></>
+                  ? (
+                    <div>
+                      <div>No incidents{activeProjectId !== "ALL" ? " for this project" : ""} yet.</div>
+                      <div className="btn-row" style={{ justifyContent: "center", marginTop: 12 }}>
+                        {onDemo && <button className="btn btn-primary btn-sm" onClick={() => onDemo(false)}>Trigger Demo P1 (War Room)</button>}
+                        <button className="btn btn-sm" onClick={onNew}>Report an incident</button>
+                      </div>
+                    </div>
+                  )
                   : "No incidents match this view."}
               </td></tr>
             )}
@@ -1825,7 +1833,7 @@ function App() {
       </header>
 
       {route.page === "dashboard" && (
-        <Dashboard incidents={visible} activeProjectId={activeProjectId} projects={projects} onOpen={openIncident} onNew={() => setNewOpen(true)} />
+        <Dashboard incidents={visible} activeProjectId={activeProjectId} projects={projects} onOpen={openIncident} onNew={() => setNewOpen(true)} onDemo={triggerDemo} />
       )}
 
       {route.page === "admin" && (

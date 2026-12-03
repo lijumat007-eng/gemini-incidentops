@@ -110,3 +110,56 @@ def test_sessions_live_in_their_own_file(client, tmp_path):
     assert IncidentStateStore.sessions_db_path(store.db_path).endswith("incidentops_sessions.db")
     client.post("/api/demo/trigger")
     assert Path(IncidentStateStore.sessions_db_path(store.db_path)).exists()
+
+
+def test_showcase_seed_populates_empty_db_idempotently(tmp_path, monkeypatch, config_dir):
+    from fastapi.testclient import TestClient
+    from app.config import settings
+    from app.main import create_app
+
+    db = str(tmp_path / "showcase.db")
+    monkeypatch.setattr(settings, "seed_showcase_on_empty", True)
+
+    with TestClient(create_app(custom_db_path=db, config_dir=config_dir)) as c1:
+        incs = c1.get("/api/incidents").json()
+        assert {i["id"] for i in incs} == {"INCOPS-DEMO-001", "INCOPS-DEMO-002"}
+        by_id = {i["id"]: i for i in incs}
+        assert by_id["INCOPS-DEMO-001"]["status"] == "VERIFIED_RESOLVED"
+        assert by_id["INCOPS-DEMO-001"]["learning_card_id"] == "LC-DEMO-001"
+        assert by_id["INCOPS-DEMO-002"]["status"] == "VOICE_BRIDGE_ACTIVE"
+        assert by_id["INCOPS-DEMO-002"]["servicenow_sys_id"] is None
+
+        cards = c1.get("/api/learning-cards").json()
+        assert any(c["card_id"] == "LC-DEMO-001" and c["status"] == "PUBLISHED" for c in cards)
+        assert _run(c1.app.state.state_store.rebuild_projection()) == 2
+
+    # Second boot on the same DB must not duplicate or overwrite existing records.
+    with TestClient(create_app(custom_db_path=db, config_dir=config_dir)) as c2:
+        incs2 = c2.get("/api/incidents").json()
+        assert len(incs2) == 2
+
+
+def test_showcase_active_incident_supports_voice_turn_and_approval(tmp_path, monkeypatch, config_dir):
+    from fastapi.testclient import TestClient
+    from app.config import settings
+    from app.main import create_app
+
+    db = str(tmp_path / "showcase_flow.db")
+    monkeypatch.setattr(settings, "seed_showcase_on_empty", True)
+
+    with TestClient(create_app(custom_db_path=db, config_dir=config_dir)) as c:
+        turn = c.post(
+            "/api/incidents/INCOPS-DEMO-002/voice-turn",
+            json={"text": "Verified BATCH_TABLE_REGISTRY missing mapping, email me the PR"},
+        )
+        assert turn.status_code == 200
+        proposed = turn.json()["incident"]
+        assert proposed["status"] == "AWAITING_EMAIL_APPROVAL"
+        assert proposed["action_proposal"] is not None
+
+        approved = c.post("/api/incidents/INCOPS-DEMO-002/approve", json={"approver": "judge-sre"})
+        assert approved.status_code == 200
+        resolved = approved.json()
+        assert resolved["status"] == "VERIFIED_RESOLVED"
+        assert resolved["execution"]["post_check_passed"] is True
+        assert resolved["learning_card_id"]

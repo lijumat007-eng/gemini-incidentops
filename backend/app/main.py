@@ -21,6 +21,7 @@ from app.config_loader import ProjectConfig, ProjectRegistry
 from app.models import IncidentRecord, InvalidStateError, RemediationFailedError
 from app.tools.alert_mapping import AlertMappingError, AlertSourceConfig, load_alert_sources, map_alert
 from app.tools.servicenow_poller import ServiceNowPoller
+from app.adk.showcase import seed_showcase_if_empty
 from app.adk.state_store import IncidentStateStore
 from app.store.database import IncidentStore
 from app.tools.data_access import demo_business_date
@@ -60,6 +61,8 @@ def create_app(custom_db_path: str | None = None, config_dir: str | Path | None 
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        if settings.should_seed_showcase:
+            await seed_showcase_if_empty(state_store, store, registry, settings)
         # Background ServiceNow polling (PDI mode only; see config/alert_sources.yaml).
         app.state.servicenow_poller.start_background()
         yield

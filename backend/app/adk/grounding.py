@@ -240,7 +240,7 @@ class ProjectGroundingLoader:
                 source_type="datastore_rag",
                 title=f"Grounded Business Logic: {title}",
                 snippet=snippet,
-                citation_url=link or None,
+                citation_url=link or "",
                 version="gcs-rag",
             )
             parsed.append((is_focused, ref))

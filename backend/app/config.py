@@ -13,6 +13,7 @@ class Settings(BaseSettings):
     )
 
     app_env: str = "local"
+    seed_showcase_on_empty: bool | None = None  # None = auto-seed showcase incidents when app_env=cloudrun & DB is empty
     public_base_url: str = "http://localhost:8000"
     db_path: str = str(BASE_DIR / "data" / "incidentops.db")
 
@@ -80,6 +81,12 @@ class Settings(BaseSettings):
     operator_api_key: str = ""
     # Comma-separated list of allowed browser origins for CORS.
     cors_origins: str = "http://localhost:8000,http://127.0.0.1:8000"
+
+    @property
+    def should_seed_showcase(self) -> bool:
+        if self.seed_showcase_on_empty is not None:
+            return bool(self.seed_showcase_on_empty)
+        return self.app_env.lower() == "cloudrun"
 
     @property
     def cors_origin_list(self) -> list[str]:
