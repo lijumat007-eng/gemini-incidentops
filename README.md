@@ -8,8 +8,10 @@ Gemini IncidentOps turns automated scheduler/monitoring alerts (AutoSys, Airflow
 
 ## Documentation Index
 - **[Architecture & Guardrails](docs/ARCHITECTURE.md)** — Component topology, externalized multi-project YAML design, Model Armor, SQL DDL/DML blocking, Context Scoper, and GCP deployment mapping.
-- **[ADK 2.0 Migration — Design Decisions](docs/ADK2_MIGRATION_DESIGN.md)**: Workflow graph, the human-approval gate for the fix step, a single owner for incident state, latency/cost controls, and phase order.
+- **[ADK 2.0 Migration — Design Decisions](docs/ADK2_MIGRATION_DESIGN.md)** — Workflow graph, the human-approval gate for the fix step, a single owner for incident state, latency/cost controls, and phase order.
 - **[Design, Flows & Future Upgrades](docs/DESIGN_AND_FLOWS.md)** — Incident State Graph, sequence flows (Voice Barge-In, Direct Auto-Fix, Email HITL), UI design, and the post-hackathon roadmap.
+- **[ServiceNow PDI Setup](docs/SERVICENOW_PDI_SETUP.md)** — Configuring the ServiceNow integration user, assignment group, and test scenarios.
+- **[Demo Script](docs/DEMO_SCRIPT.md)** — End-to-end automated demo runbook (ServiceNow-first trigger, Vertex AI Search RAG, Live Voice War Room, Cloud SQL fix, and Learning Card).
 
 ---
 
@@ -54,8 +56,9 @@ With `EMAIL_MODE=mock` (the default) nothing is sent. The RCA email, including i
 - **Included:** `servicenow`, `autosys`, and `alertmanager` as an example. Adding PagerDuty, Datadog or another source is config only.
 - **Duplicates:** incidents are deduped on the source's ID.
 
-**ServiceNow PDI**
-- **Pick-up:** with `SERVICENOW_MODE=pdi`, IncidentOps polls for new tickets assigned to the configured group, every 30 s or on demand with `POST /api/servicenow/poll`. A PDI can't call back to a laptop, so it can't use the webhook.
+**ServiceNow PDI & Startup Sync**
+- **Startup & Pick-up:** with `SERVICENOW_MODE=pdi`, IncidentOps syncs all tickets assigned to the configured group on startup (`New`, `In Progress`, and historical `Resolved`/`Closed`/`Canceled` tickets), polls every 30 s for `New` tickets (or on demand via `POST /api/servicenow/poll`), and surfaces a dashboard warning banner if the PDI is hibernating. On Cloud Run (`APP_ENV=cloudrun`), showcase demo incidents seed automatically only if the store remains empty.
+- **Vertex AI Search RAG:** project runbook PDFs stored in Cloud Storage are indexed in Discovery Engine (`grounding.rag.datastore_id`), queried by the Context Scoper using the classifier's incident family + live diagnostic checks, and cited in RCA.
 - **While working:** the ticket moves to In Progress and gets work notes.
 - **When resolved:** it gets ServiceNow's required resolution code and notes. The code is configurable per remedy (`close_code`).
 - **Routing:** an incident goes to the project whose `job_patterns` match its job, else whose `service_catalog` has its service, else whose `routing_keywords` appear in its text. If no project claims it, it goes to a person as **unassigned**. It's never handed to another project's databases and fixes.

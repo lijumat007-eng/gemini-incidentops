@@ -88,7 +88,7 @@ Not every incident needs a PR. Each project lists **remedies** in its YAML (`rem
 6. **Approval** works the same for every remedy (dashboard or signed email link). The button says what will happen ("Approve force success", "Confirm close").
 7. **Execution and learning:** the executor acts according to the chosen remedy. No-code resolutions still draft a learning card, so the pattern is recognised next time.
 
-Scheduler actions run through `SchedulerAdapter` (`backend/app/tools/scheduler_adapter.py`). It's mock-only for now (recorded locally); the real AutoSys and Airflow integrations aren't wired yet.
+Scheduler and database remediation steps run declaratively through `ActionRunner` (`backend/app/tools/action_runner.py`, `executor: actions`), supporting live Cloud SQL PostgreSQL (`SCHEDULER_MODE=postgres`), HTTP webhooks, and non-shell commands, or offline simulation (`SCHEDULER_MODE=mock`).
 
 ---
 
@@ -102,9 +102,9 @@ Scheduler actions run through `SchedulerAdapter` (`backend/app/tools/scheduler_a
    - Upgrade `SandboxDryRunTool` from isolated temp-directory YAML validation to ephemeral **gVisor / Cloud Run Job** containers (`--network=none`, `--read-only`) capable of running full unit tests, SQL EXPLAIN plans, and headless browser verification for Agent Screen Share.
 4. **Automated Google Calendar / Meet & MS Teams Provisioning**:
    - Replace the configurable static `meeting_url` with live **Google Calendar API** (`conferenceDataVersion=1`) / **Microsoft Graph API** calls that dynamically mint per-incident Meet/Teams bridges and send calendar invites to YAML `stakeholders`.
-5. **Managed GCP Production Persistence & Enterprise Grounding**:
-   - Replace local SQLite with **Cloud Firestore** (incident state & Learning Cards) + **GCS & Vertex AI Search / Gemini Enterprise Search** (ACL-scoped SharePoint/ServiceNow RAG).
-   - Enable native drivers (`snowflake-connector-python`, `psycopg`, `oracledb`, `google-cloud-bigquery`) in `DBConnectorFactory` with credentials pulled from **GCP Secret Manager**.
+5. **Managed GCP Production Persistence & ACL-Scoped Enterprise Grounding**:
+   - Upgrade container-local SQLite to **Cloud Firestore** (or Cloud SQL-backed ADK sessions) and expand **Vertex AI Search** from GCS PDFs to ACL-scoped SharePoint/ServiceNow connectors.
+   - Enable native drivers (`snowflake-connector-python`, `oracledb`, `google-cloud-bigquery`) in `DBConnectorFactory` alongside the live Cloud SQL PostgreSQL connector with credentials pulled from **GCP Secret Manager**.
 6. **Live ServiceNow PDI Outbound Webhooks & GitHub PR Automation**:
    - Configure ServiceNow Flow Designer / Async Business Rules to push real-time tickets to Cloud Run `/webhooks/servicenow`, and enable `GIT_PR_MODE=github` + `EMAIL_MODE=smtp` for full production loop closure.
 7. **Interactive Warehouse Table Explorer & Live Sandboxed Browser Screen Share**:

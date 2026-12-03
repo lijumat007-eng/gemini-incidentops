@@ -113,7 +113,7 @@ Replace `YYYY-MM-DD` with **today's date**: the scenarios in step 6 break today'
 - **Code-fix PR:** a **Change Request** is also created in the PDI.
 
 ### Notes
-- **Which tickets it picks up:** active, state New, and assigned to IncidentOps Batch SRE. A picked-up ticket moves to In Progress and is never picked up twice.
+- **Which tickets it loads and polls:** On startup, IncidentOps syncs all tickets assigned to `IncidentOps Batch SRE` (`New`, `In Progress`, and historical `Resolved`/`Closed`/`Canceled` tickets). Ongoing 30 s polls pick up `New` tickets (moving them to `In Progress`) and sync external resolutions or group transfers back into IncidentOps.
 - **No job name in the ticket:** it still becomes an IncidentOps incident, sent to a person (project "unassigned"). It never goes to a guessed project.
 - **The ticket's Correlation ID** (a standard field) can also hold the job name, if a monitoring tool fills it.
-- **PDIs hibernate after about 10 days of no use.** Wake yours at developer.servicenow.com before a demo.
+- **PDIs hibernate after about 10 days of no use.** Wake yours at developer.servicenow.com before a demo; if the PDI is asleep, IncidentOps displays a warning banner with a link to wake it and retries automatically every 30 s.

@@ -29,10 +29,10 @@ flowchart TB
     end
 
     subgraph Data["Data, Grounding & Audit Layer"]
-        DB["SQLite / Firestore (Incidents, Learning Cards, Audit Events)"]
+        DB["SQLite + ADK Sessions (Incidents, Learning Cards, Audit Events)"]
         RO["Read-Only DB Connectors (SQLite / Snowflake / Postgres / Oracle / BigQuery)"]
         SQLGuard["SQLGuardrailValidator (SELECT-Only, DDL/DML Blocked)"]
-        Ground["Grounding Loader (Data Federation, RAG, MCP)"]
+        Ground["Grounding Loader (Vertex AI Search RAG, GCS PDFs, Data Federation, MCP)"]
     end
 
     AutoSys --> API
