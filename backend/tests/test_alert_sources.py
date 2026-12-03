@@ -124,3 +124,123 @@ def test_job_from_the_built_in_correlation_id(client):
     inc = _post(client, "servicenow", {"sys_id": "cid", "number": "INC0030002", "correlation_id": "AUTOSYS_FX_RECON",
                                        "short_description": "Batch failure", "description": "2026-11-26"}).json()
     assert inc["job_id"] == "AUTOSYS_FX_RECON" and inc["project_id"] == "settlement-batch"
+
+
+def test_sync_history_imports_resolved_and_adopts_in_progress_without_mutating_servicenow(client, monkeypatch):
+    poller = client.app.state.servicenow_poller
+    state_updates = []
+    history_rows = [
+        {
+            "sys_id": "sn-86",
+            "number": "INC0010086",
+            "state": "2",
+            "priority": "1",
+            "short_description": "AutoSys P1 Batch Fail: AUTOSYS_EOD_SETTLEMENT exited with code 2",
+            "description": "Control total mismatch. Business date 2026-12-02.",
+            "sys_created_on": "2026-12-02 18:07:39",
+            "sys_updated_on": "2026-12-03 12:08:25",
+        },
+        {
+            "sys_id": "sn-82",
+            "number": "INC0010082",
+            "state": "6",
+            "priority": "1",
+            "short_description": "AutoSys P1 Batch Fail: AUTOSYS_EOD_SETTLEMENT exited with code 2",
+            "description": "Control total mismatch. Business date 2026-12-01.",
+            "close_code": "Solution provided",
+            "close_notes": "Reverse duplicate upstream load; PR #643 and change CHG0030013.",
+            "resolved_at": "2026-12-01 10:53:23",
+            "sys_created_on": "2026-12-01 04:17:41",
+            "sys_updated_on": "2026-12-01 10:53:23",
+            "sys_updated_by": "incidentops.integration",
+        },
+        {
+            "sys_id": "sn-99",
+            "number": "INC0010099",
+            "state": "8",
+            "priority": "2",
+            "short_description": "AutoSys Fail: AUTOSYS_FX_RECON canceled manually",
+            "description": "Business date 2026-11-30.",
+            "sys_created_on": "2026-11-30 09:00:00",
+            "sys_updated_on": "2026-11-30 10:00:00",
+        },
+    ]
+
+    async def fake_query(query, fields, limit):
+        assert "assignment_group.name=IncidentOps Batch SRE" in query
+        assert "close_notes" in fields and "resolved_at" in fields
+        return history_rows
+
+    async def fake_update(*args, **kwargs):
+        state_updates.append((args, kwargs))
+        return {}
+
+    monkeypatch.setattr(type(poller.adapter), "is_pdi", property(lambda self: True))
+    monkeypatch.setattr(poller.adapter, "query_incidents", fake_query)
+    monkeypatch.setattr(poller.adapter, "update_incident_state", fake_update)
+
+    first = asyncio.run(poller.sync_history())
+    assert len(first) == 3
+    assert state_updates == []  # In Progress & historical tickets must not be re-patched in ServiceNow
+
+    by_num = {i["servicenow_number"]: i for i in client.get("/api/incidents").json()}
+    assert by_num["INC0010086"]["status"] == "VOICE_BRIDGE_ACTIVE"
+    assert by_num["INC0010086"]["created_at"].startswith("2026-12-02T18:07:39+00:00")
+    assert by_num["INC0010082"]["status"] == "VERIFIED_RESOLVED"
+    assert by_num["INC0010082"]["updated_at"].startswith("2026-12-01T10:53:23+00:00")
+    assert by_num["INC0010082"]["execution"]["pr_number"] == "#643"
+    assert by_num["INC0010082"]["execution"]["servicenow_change_number"] == "CHG0030013"
+    assert by_num["INC0010082"]["execution"]["action_summary"] == "Solution provided"
+    assert by_num["INC0010099"]["status"] == "CLOSED_EXTERNALLY"
+
+    # Second run dedupes everything without adding duplicates.
+    asyncio.run(poller.sync_history())
+    assert len(client.get("/api/incidents").json()) == 3
+
+
+def test_pdi_history_runs_before_showcase_seed_so_demo_is_skipped(tmp_path, monkeypatch, config_dir):
+    from fastapi.testclient import TestClient
+    from app.main import create_app
+    from app.tools.servicenow_adapter import ServiceNowAdapter
+
+    rows = [
+        {
+            "sys_id": "sn-boot-86",
+            "number": "INC0010086",
+            "state": "2",
+            "priority": "1",
+            "short_description": "AutoSys P1 Batch Fail: AUTOSYS_EOD_SETTLEMENT exited with code 2",
+            "description": "Business date 2026-12-02.",
+            "sys_created_on": "2026-12-02 18:07:39",
+        },
+        {
+            "sys_id": "sn-boot-82",
+            "number": "INC0010082",
+            "state": "6",
+            "priority": "1",
+            "short_description": "AutoSys P1 Batch Fail: AUTOSYS_EOD_SETTLEMENT exited with code 2",
+            "description": "Business date 2026-12-01.",
+            "close_code": "Solution provided",
+            "close_notes": "Reversed duplicate load.",
+            "resolved_at": "2026-12-01 10:53:23",
+            "sys_created_on": "2026-12-01 04:17:41",
+        },
+    ]
+
+    async def fake_query(self, query, fields, limit):
+        return rows if "ORDERBYDESCsys_created_on" in query else []
+
+    monkeypatch.setattr(ServiceNowAdapter, "query_incidents", fake_query)
+    monkeypatch.setattr(ServiceNowAdapter, "get_tickets", lambda self, ids: asyncio.sleep(0, []))
+    monkeypatch.setattr(ServiceNowAdapter, "update_incident_state", lambda *a, **k: asyncio.sleep(0, {}))
+    monkeypatch.setattr(settings, "servicenow_mode", "pdi")
+    monkeypatch.setattr(settings, "servicenow_instance_url", "https://dev1.service-now.com")
+    monkeypatch.setattr(settings, "servicenow_user", "incidentops.integration")
+    monkeypatch.setattr(settings, "servicenow_password", "pw")
+    monkeypatch.setattr(settings, "seed_showcase_on_empty", True)
+
+    with TestClient(create_app(custom_db_path=str(tmp_path / "pdi_boot.db"), config_dir=config_dir)) as c:
+        incs = c.get("/api/incidents").json()
+        nums = {i.get("servicenow_number") for i in incs}
+        assert nums == {"INC0010086", "INC0010082"}
+        assert not any(i["id"].startswith("INCOPS-DEMO-") for i in incs)

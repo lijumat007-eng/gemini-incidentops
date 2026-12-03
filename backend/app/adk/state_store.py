@@ -56,9 +56,12 @@ class IncidentStateStore:
 
     # ------------------------------------------------------------------ writes
 
-    async def commit_state(self, incident: IncidentRecord, author: str = "adk-graph") -> int:
+    async def commit_state(
+        self, incident: IncidentRecord, author: str = "adk-graph", preserve_updated_at: bool = False
+    ) -> int:
         """Persist the incident as the new state of its ADK session and project it. Returns the version."""
-        incident.updated_at = utc_now()
+        if not preserve_updated_at or not incident.updated_at:
+            incident.updated_at = utc_now()
         session = await self._session(incident.id)
         version = int(session.state.get(VERSION_KEY, 0)) + 1
         event = Event(

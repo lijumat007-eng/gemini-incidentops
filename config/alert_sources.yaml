@@ -21,6 +21,7 @@ sources:
     fields:
       external_id: sys_id
       external_number: number
+      external_state: state
       title: short_description
       description: {from: [description, short_description]}
       # No ServiceNow customization needed: the job comes from the built-in Correlation ID (integrations put the
@@ -39,8 +40,11 @@ sources:
       # New tickets for the IncidentOps assignment group. Picked-up tickets move to In Progress, so they
       # are not picked up again.
       query: "active=true^state=1^assignment_group.name=IncidentOps Batch SRE^ORDERBYsys_created_on"
-      fields: [sys_id, number, short_description, description, priority, correlation_id, cmdb_ci.name, u_job_name, u_business_date, u_incidentops_project]
+      fields: [sys_id, number, state, short_description, description, priority, correlation_id, cmdb_ci.name, u_job_name, u_business_date, u_incidentops_project]
       limit: 5
+      # Startup and manual history sync across all states (New, In Progress, Resolved, Closed) for our group.
+      history_query: "assignment_group.name=IncidentOps Batch SRE^ORDERBYDESCsys_created_on"
+      history_limit: 25
 
   autosys:
     fields:

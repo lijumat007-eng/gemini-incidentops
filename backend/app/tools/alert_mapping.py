@@ -25,6 +25,8 @@ class PollConfig(BaseModel):
     query: str = ""
     fields: list[str] = Field(default_factory=list)
     limit: int = 5
+    history_query: str = ""
+    history_limit: int = 25
 
 
 class AlertSourceConfig(BaseModel):
@@ -46,6 +48,7 @@ class MappedAlert(BaseModel):
     project_id: str | None = None
     external_id: str = ""
     external_number: str = ""
+    external_state: str = ""
 
 
 class AlertMappingError(ValueError):
@@ -139,4 +142,5 @@ def map_alert(source: str, cfg: AlertSourceConfig, payload: dict[str, Any]) -> M
         project_id=f.get("project_id") or None,
         external_id=external_id,
         external_number=f.get("external_number", ""),
+        external_state=f.get("external_state", ""),
     )

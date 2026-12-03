@@ -1,7 +1,9 @@
 import asyncio
+from datetime import datetime, timezone
 from html import escape
 import json
 import logging
+import re
 import time
 import uuid
 from collections import defaultdict
@@ -53,6 +55,7 @@ from app.tools.diagnostics import DiagnosticsTool
 from app.tools.email_and_pr import EmailAndPRAdapter
 from app.tools.sandbox_dry_run import SandboxDryRunTool
 from app.tools.action_runner import ActionRunner
+from app.tools.alert_mapping import AlertSourceConfig, get_path, map_alert
 from app.tools.servicenow_adapter import ServiceNowAdapter
 
 logger = logging.getLogger(__name__)
@@ -68,6 +71,19 @@ _TERMINAL_OR_EXECUTING = {
 }
 # ServiceNow states that mean someone else finished the ticket (6 Resolved, 7 Closed, 8 Canceled).
 _SN_FINISHED = {"6": "Resolved", "7": "Closed", "8": "Canceled"}
+
+
+def _parse_sn_timestamp(raw: Any) -> str:
+    """Convert a ServiceNow UTC timestamp ('YYYY-MM-DD HH:MM:SS') into ISO-8601 UTC."""
+    text = str(raw or "").strip()
+    if not text:
+        return utc_now()
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
+        try:
+            return datetime.strptime(text[:19], fmt).replace(tzinfo=timezone.utc).isoformat()
+        except ValueError:
+            continue
+    return text if ("T" in text and ("+" in text or text.endswith("Z"))) else utc_now()
 
 # A proposal that is still "open": waiting for approval, or blocked by a failed pre-check. Either can be
 # replaced by another remedy or sent back to the War Room.
@@ -264,9 +280,11 @@ class IncidentWorkflowGraph:
         severity: str = "P1",
         existing_sn_number: str | None = None,
         existing_sn_sys_id: str | None = None,
+        existing_sn_state: str | None = None,
         skip_voice_if_clear: bool = False,
         preferred_project_id: str | None = None,
         source_system: str = "autosys",
+        created_at: str | None = None,
     ) -> IncidentRecord:
         existing = self.store.get_incident_by_idempotency(idempotency_key)
         if existing:
@@ -282,9 +300,11 @@ class IncidentWorkflowGraph:
             severity=severity,
             existing_sn_number=existing_sn_number,
             existing_sn_sys_id=existing_sn_sys_id,
+            existing_sn_state=existing_sn_state,
             skip_voice_if_clear=skip_voice_if_clear,
             preferred_project_id=preferred_project_id,
             source_system=source_system,
+            created_at=created_at,
         )
         incident_id = intake["incident_id"]
 
@@ -323,9 +343,11 @@ class IncidentWorkflowGraph:
         severity: str = "P1",
         existing_sn_number: str | None = None,
         existing_sn_sys_id: str | None = None,
+        existing_sn_state: str | None = None,
         skip_voice_if_clear: bool = False,
         preferred_project_id: str | None = None,
         source_system: str = "autosys",
+        created_at: str | None = None,
     ) -> dict[str, Any]:
         """Screen the report (Model Armor; raises PermissionError) and build the intake payload the Workflow's
         intake node expects. Shared by the API front door and the ADK dev UI playground."""
@@ -358,6 +380,8 @@ class IncidentWorkflowGraph:
             "source_system": source_system,
             "existing_sn_number": existing_sn_number,
             "existing_sn_sys_id": existing_sn_sys_id,
+            "existing_sn_state": existing_sn_state,
+            "created_at": created_at,
             "skip_voice": skip_voice_if_clear,
         }
 
@@ -375,6 +399,7 @@ class IncidentWorkflowGraph:
             severity="1" if data["severity"] == "P1" else "2",
             existing_number=data.get("existing_sn_number"),
             existing_sys_id=data.get("existing_sn_sys_id"),
+            existing_state=data.get("existing_sn_state"),
         )
         incident = IncidentRecord(
             id=data["incident_id"],
@@ -394,6 +419,7 @@ class IncidentWorkflowGraph:
             meeting_link=data["meeting_link"],
             stakeholders=data["stakeholders"],
             source_system=data["source_system"],
+            created_at=data.get("created_at") or utc_now(),
         )
         await self._save(incident)
         await self._audit(incident.id, "01_INTAKE", "adk-graph", "incident_intake", {"servicenow": sn_res, "project_id": incident.project_id})
@@ -1181,6 +1207,93 @@ class IncidentWorkflowGraph:
         return new
 
     # ------------------------------------------------------------------ ServiceNow -> IncidentOps
+
+    async def import_finished_servicenow_ticket(
+        self, source: str, record: dict[str, Any], cfg: AlertSourceConfig
+    ) -> IncidentRecord:
+        """Import a historical Resolved/Closed/Canceled ServiceNow ticket without re-running workflows or mutating SN."""
+        alert = map_alert(source, cfg, record)
+        existing = self.store.get_incident_by_idempotency(alert.idempotency_key)
+        if existing:
+            return existing
+
+        title, title_flags = self._screen_text(alert.title, "intake title")
+        description, desc_flags = self._screen_text(alert.description, "intake description")
+        project_cfg = self.registry.resolve_project(
+            alert.job_id,
+            alert.service_name,
+            preferred_project_id=alert.project_id,
+            text=f"{title} {description}",
+        )
+        project_id = project_cfg.project_id if project_cfg else UNASSIGNED_PROJECT
+        service = alert.service_name or (project_cfg.service_catalog[0] if project_cfg and project_cfg.service_catalog else alert.job_id)
+
+        sn_state = (alert.external_state or str(get_path(record, "state") or "6")).strip()
+        state_label = _SN_FINISHED.get(sn_state, "Resolved")
+        status = IncidentStatus.CLOSED_EXTERNALLY if sn_state == "8" else IncidentStatus.VERIFIED_RESOLVED
+        close_code = str(get_path(record, "close_code") or "").strip()
+        close_notes = str(get_path(record, "close_notes") or "").strip()
+        updated_by = str(get_path(record, "sys_updated_by") or "servicenow").strip()
+        created_at = _parse_sn_timestamp(get_path(record, "sys_created_on"))
+        resolved_ts = get_path(record, "resolved_at") or get_path(record, "sys_updated_on") or get_path(record, "sys_created_on")
+        updated_at = _parse_sn_timestamp(resolved_ts)
+
+        pr_match = re.search(r"#\d+", close_notes)
+        chg_match = re.search(r"\bCHG\d+\b", close_notes)
+        lower_notes = close_notes.lower()
+        if "reverse" in lower_notes and "duplicate" in lower_notes:
+            remedy = "reverse_duplicate_load"
+        elif pr_match or chg_match or "change" in close_code.lower():
+            remedy = "code_fix_pr"
+        else:
+            remedy = "servicenow_resolved"
+
+        incident_id = f"INCOPS-{uuid.uuid4().hex[:8].upper()}"
+        incident = IncidentRecord(
+            id=incident_id,
+            idempotency_key=alert.idempotency_key,
+            project_id=project_id,
+            servicenow_sys_id=alert.external_id or None,
+            servicenow_number=alert.external_number or None,
+            source_system=source,
+            job_id=alert.job_id,
+            business_date=alert.business_date,
+            service_name=service,
+            severity=alert.severity,
+            title=title,
+            description=description,
+            status=status,
+            current_stage="06_HITL_FIX_AND_LEARN",
+            active_agent="servicenow-sync",
+            armor_flags=title_flags + desc_flags,
+            stakeholders=[s.model_dump() for s in project_cfg.stakeholders] if project_cfg else [],
+            execution=ExecutionResult(
+                remedy=remedy,
+                action_summary=close_code or f"{state_label} in ServiceNow",
+                pr_number=pr_match.group(0) if pr_match else None,
+                servicenow_change_number=chg_match.group(0) if chg_match else None,
+                post_check_passed=(sn_state != "8"),
+                post_check_summary=close_notes or f"Ticket {state_label.lower()} in ServiceNow.",
+                executed_at=updated_at,
+            ),
+            created_at=created_at,
+            updated_at=updated_at,
+        )
+        async with self._locks[incident.id]:
+            await self.state.commit_state(incident, author="servicenow-history", preserve_updated_at=True)
+            await self._audit(
+                incident.id,
+                "06_HITL_FIX_AND_LEARN",
+                f"servicenow:{updated_by}",
+                "imported_from_servicenow",
+                {
+                    "ticket": alert.external_number,
+                    "state": state_label,
+                    "close_code": close_code,
+                    "close_notes": close_notes[:300],
+                },
+            )
+        return incident
 
     async def sync_from_servicenow(self, owner_group: str = "") -> list[dict[str, Any]]:
         """Apply what people did on linked tickets in ServiceNow: resolved/closed/cancelled there, or reassigned to

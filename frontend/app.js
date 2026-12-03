@@ -148,6 +148,7 @@ function describeEvent(ev) {
     case "reassigned": return `Reassigned to ${[d.to_project, d.to_group].filter(Boolean).join(" / ")} by ${ev.actor}`;
     case "ticket_closed_in_servicenow": return `Ticket ${(d.state || "closed").toLowerCase()} in ServiceNow by ${ev.actor.replace("servicenow:", "")}`;
     case "ticket_reassigned_in_servicenow": return `Ticket moved to ${d.to_group} in ServiceNow`;
+    case "imported_from_servicenow": return `Synced ${d.ticket || "ticket"} (${d.state || "resolved"} in ServiceNow)`;
     default: return humanize(ev.action);
   }
 }
@@ -335,8 +336,9 @@ function Dashboard({ incidents, activeProjectId, projects, onOpen, onNew, onDemo
     person: (i) => i.status === "ESCALATED" || i.status === "FAILED" || isBlocked(i),
   };
 
+  const isDone = (status) => status === "VERIFIED_RESOLVED" || status === "CLOSED_EXTERNALLY" || status === "REASSIGNED";
   const rows = incidents
-    .filter((i) => (view === "all" ? true : view === "resolved" ? i.status === "VERIFIED_RESOLVED" : i.status !== "VERIFIED_RESOLVED"))
+    .filter((i) => (view === "all" ? true : view === "resolved" ? isDone(i.status) : !isDone(i.status)))
     .filter((i) => (focus ? focusMatch[focus](i) : true))
     .sort((a, b) =>
       (ATTENTION_ORDER[a.status] ?? 5) - (ATTENTION_ORDER[b.status] ?? 5) ||
@@ -661,7 +663,7 @@ function NextAction({ incident, card, onOpenWarRoom, onRefresh, onPreviewEmail }
             {incident.execution?.action_summary && <><dt>What was done</dt><dd>{incident.execution.action_summary}</dd></>}
             {incident.execution?.pr_number && <><dt>Pull request</dt><dd>{incident.execution.pr_url?.startsWith("http") ? <a href={incident.execution.pr_url} target="_blank" rel="noreferrer">{incident.execution.pr_number}</a> : <>{incident.execution.pr_number} <span className="muted small">(simulated)</span></>}</dd></>}
             {incident.execution?.servicenow_change_number && <><dt>Change</dt><dd>{incident.execution.servicenow_change_number}</dd></>}
-            <dt>Approved by</dt><dd>{incident.email_approval?.approved_by}</dd>
+            {incident.email_approval?.approved_by && <><dt>Approved by</dt><dd>{incident.email_approval.approved_by}</dd></>}
             <dt>Check</dt><dd>{incident.execution?.post_check_summary}</dd>
           </dl>
           {card && (card.status === "DRAFT" ? (

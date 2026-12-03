@@ -19,7 +19,7 @@ from app.agents.voice_war_room import VoiceWarRoomBridge, narrate_event
 from app.config import settings
 from app.config_loader import ProjectConfig, ProjectRegistry
 from app.models import IncidentRecord, InvalidStateError, RemediationFailedError
-from app.tools.alert_mapping import AlertMappingError, AlertSourceConfig, load_alert_sources, map_alert
+from app.tools.alert_mapping import AlertMappingError, AlertSourceConfig, get_path, load_alert_sources, map_alert
 from app.tools.servicenow_poller import ServiceNowPoller
 from app.adk.showcase import seed_showcase_if_empty
 from app.adk.state_store import IncidentStateStore
@@ -28,7 +28,7 @@ from app.tools.data_access import demo_business_date
 from app.tools.diagnostics import DiagnosticsTool
 from app.tools.email_and_pr import EmailAndPRAdapter, approve_label
 from app.tools.servicenow_adapter import ServiceNowAdapter
-from app.workflow.incident_graph import IncidentWorkflowGraph
+from app.workflow.incident_graph import IncidentWorkflowGraph, _parse_sn_timestamp
 
 logger = logging.getLogger("incidentops")
 
@@ -61,6 +61,11 @@ def create_app(custom_db_path: str | None = None, config_dir: str | Path | None 
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        if poller.enabled and sn_source and sn_source.poll.history_query:
+            try:
+                await poller.sync_history()
+            except Exception as exc:
+                logger.warning("Initial ServiceNow history sync failed (will retry in background): %s", exc)
         if settings.should_seed_showcase:
             await seed_showcase_if_empty(state_store, store, registry, settings)
         # Background ServiceNow polling (PDI mode only; see config/alert_sources.yaml).
@@ -238,6 +243,7 @@ def create_app(custom_db_path: str | None = None, config_dir: str | Path | None 
         )
         service = alert.service_name or (project.service_catalog[0] if project and project.service_catalog else alert.job_id)
         link = cfg.links_servicenow and alert.external_id and alert.external_number
+        created_raw = get_path(payload, "sys_created_on")
         return await graph.start_incident(
             idempotency_key=alert.idempotency_key,
             job_id=alert.job_id,
@@ -248,8 +254,10 @@ def create_app(custom_db_path: str | None = None, config_dir: str | Path | None 
             severity=alert.severity,
             existing_sn_number=alert.external_number if link else None,
             existing_sn_sys_id=alert.external_id if link else None,
+            existing_sn_state=alert.external_state or None,
             preferred_project_id=project.project_id if project else None,
             source_system=source,
+            created_at=_parse_sn_timestamp(created_raw) if created_raw else None,
         )
 
     @app.post("/webhooks/{source}", dependencies=[Depends(require_webhook_secret)])
@@ -262,6 +270,9 @@ def create_app(custom_db_path: str | None = None, config_dir: str | Path | None 
     poller = ServiceNowPoller(
         servicenow, sn_source or AlertSourceConfig(), lambda source, record: start_from_alert(source, record),
         sync=lambda: graph.sync_from_servicenow(owner_group),
+        import_finished=lambda source, record: graph.import_finished_servicenow_ticket(
+            source, record, sn_source or AlertSourceConfig()
+        ),
     )
 
     # IncidentOps -> ServiceNow: milestone work notes on the linked ticket, so people there can follow along.
@@ -320,14 +331,17 @@ def create_app(custom_db_path: str | None = None, config_dir: str | Path | None 
     app.state.servicenow_poller = poller
 
     @app.post("/api/servicenow/poll")
-    async def servicenow_poll_now(_operator: str = Depends(require_operator)):
-        """Pick up new ServiceNow tickets now (PDI mode), instead of waiting for the background poll."""
+    async def servicenow_poll_now(
+        history: bool = Query(default=False), _operator: str = Depends(require_operator)
+    ):
+        """Pick up new ServiceNow tickets now (or full group history with ?history=true), instead of waiting."""
         if not servicenow.is_pdi:
             raise HTTPException(status_code=409, detail="SERVICENOW_MODE is not 'pdi' (or the instance URL / user is not set)")
         if sn_source is None or not sn_source.poll.query:
             raise HTTPException(status_code=409, detail="No servicenow.poll.query in config/alert_sources.yaml")
         try:
-            return {"picked_up": await poller.poll_once(), "synced": await graph.sync_from_servicenow(owner_group)}
+            picked = await poller.sync_history() if (history or not poller._history_synced) else await poller.poll_once()
+            return {"picked_up": picked, "synced": await graph.sync_from_servicenow(owner_group)}
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"ServiceNow poll failed: {type(exc).__name__}: {exc}")
 

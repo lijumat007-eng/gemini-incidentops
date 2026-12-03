@@ -32,9 +32,13 @@ class ServiceNowAdapter:
         severity: str = "1",
         existing_number: str | None = None,
         existing_sys_id: str | None = None,
+        existing_state: str | None = None,
     ) -> dict[str, Any]:
         if existing_number and existing_sys_id:
-            await self.update_incident_state(existing_sys_id, state="2", work_note="IncidentOps ADK workflow started (In Progress).")
+            if str(existing_state or "").strip() != "2":
+                await self.update_incident_state(
+                    existing_sys_id, state="2", work_note="IncidentOps ADK workflow started (In Progress)."
+                )
             return {"sys_id": existing_sys_id, "number": existing_number, "state": "2", "mode": "linked"}
 
         if self.is_pdi:
