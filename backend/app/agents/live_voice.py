@@ -218,7 +218,12 @@ class LiveVoiceLink:
         self._probing = False
         self._in_buf = ""
         self._out_buf = ""
+        # Whether the model turn now being spoken is kept out of the transcript (e.g. the opening greeting).
+        # A turn sent while the model is still talking interrupts it; its flag waits in _pending_skip until
+        # the interrupted turn has ended, so the rest of a skipped greeting never leaks into the transcript.
         self._skip_next_out_transcript = False
+        self._turn_active = False
+        self._pending_skip: bool | None = None
         # Optional Live features; switched off for good if the model rejects them at connect.
         self._advanced = self._advanced_requested()
         self.fallback_used = False
@@ -368,6 +373,8 @@ class LiveVoiceLink:
                     )
                 self._queue = LiveRequestQueue()
                 self._in_buf = self._out_buf = ""
+                self._turn_active = False
+                self._pending_skip = None
                 self._probing = True
                 self._task = asyncio.create_task(self._consume(self._queue))
                 done, _ = await asyncio.wait({self._task}, timeout=CONNECT_PROBE_SEC)
@@ -497,12 +504,21 @@ class LiveVoiceLink:
         if not await self._ensure_connected():
             return False
         from google.genai import types
-        self._skip_next_out_transcript = not record_transcript
+        if self._turn_active:
+            self._pending_skip = not record_transcript  # applies once the interrupted turn has ended
+        else:
+            self._skip_next_out_transcript = not record_transcript
         self._queue.send_content(types.Content(role="user", parts=[types.Part(text=text)]))
         self._expect_answer(text)
         return True
 
     # ------------------------------------------------------------------ events
+
+    def _end_turn(self) -> None:
+        """The model turn ended (finished or interrupted): the next turn uses the flag its own request set."""
+        self._turn_active = False
+        self._skip_next_out_transcript = bool(self._pending_skip)
+        self._pending_skip = None
 
     @staticmethod
     def _merge(buffer: str, final_text: str) -> str:
@@ -539,8 +555,14 @@ class LiveVoiceLink:
             if self._gave_up:
                 self._gave_up = False
                 await self._safe_send({"type": "live_reconnected", "message": "The assistant is responding again."})
+        if has_output and not getattr(event, "interrupted", False):
+            self._turn_active = True
         if getattr(event, "interrupted", False):
             await self._safe_send({"type": "tts_cancelled", "reason": "gemini_vad_barge_in"})
+            # What was said of the cut-off turn is still a turn (unless it was a skipped one, e.g. the greeting).
+            pending_out, self._out_buf = self._out_buf, ""
+            await self._emit_transcript("bot", pending_out)
+            self._end_turn()
 
         in_tr = getattr(event, "input_transcription", None)
         if in_tr is not None:
@@ -582,7 +604,7 @@ class LiveVoiceLink:
             self._in_buf = self._out_buf = ""
             await self._emit_transcript("sre", pending_in)
             await self._emit_transcript("bot", pending_out)
-            self._skip_next_out_transcript = False
+            self._end_turn()
             await self._safe_send({"type": "turn_complete"})
 
     async def _consume(self, queue: Any) -> None:

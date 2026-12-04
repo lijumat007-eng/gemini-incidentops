@@ -44,3 +44,4 @@ dist/
 .DS_Store
 Thumbs.db
 *.log
+demo_output/
