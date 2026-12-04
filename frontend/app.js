@@ -12,6 +12,9 @@ function localToday() {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 }
 
+// After speech stops, how long the mic keeps sending silence so Gemini's voice detection can end the turn.
+const SILENCE_TAIL_MS = 2000;
+
 function readStore(key, fallback = "") {
   try { return window.localStorage.getItem(key) || fallback; } catch { return fallback; }
 }
@@ -994,6 +997,7 @@ function WarRoomPanel({ incident, project, onClose, onIncidentUpdated }) {
   const noiseGateRef = useRef(true);
   const pttModeRef = useRef(false);
   const pttHeldRef = useRef(false);
+  const lastVoiceAtRef = useRef(0);
   const langRef = useRef(langHint);
   const wsRef = useRef(null);
   const playCtxRef = useRef(null);
@@ -1295,8 +1299,16 @@ function WarRoomPanel({ incident, project, onClose, onIncidentUpdated }) {
     if (wsRef.current?.readyState !== WebSocket.OPEN || textOnlyRef.current) return;
     if (pttModeRef.current && !pttHeldRef.current) return;
     setAudioLevel(Math.min(1, rms * 8));
-    if (noiseGateRef.current && rms < 0.012) return;
-    if (!turnSentAtRef.current) turnSentAtRef.current = performance.now();
+    const now = performance.now();
+    if (noiseGateRef.current && rms < 0.012) {
+      // Below the noise gate: for a moment after speech, send silence rather than nothing. Gemini ends a spoken
+      // turn only once it hears the pause; with no audio at all it keeps waiting for the rest of the sentence.
+      if (!lastVoiceAtRef.current || now - lastVoiceAtRef.current > SILENCE_TAIL_MS) return;
+      buffer = new ArrayBuffer(buffer.byteLength);
+    } else {
+      lastVoiceAtRef.current = now;
+      if (!turnSentAtRef.current) turnSentAtRef.current = now;
+    }
     const bytes = new Uint8Array(buffer);
     let bin = "";
     for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);

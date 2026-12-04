@@ -22,6 +22,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import wave
 from typing import Any
 
@@ -36,6 +37,7 @@ OUT_DIR = ROOT / "demo_output"
 AUDIO_DIR = OUT_DIR / "audio"
 VIDEO_RAW_DIR = OUT_DIR / "raw_video"
 CARD_HTML = OUT_DIR / "_stage_card.html"
+SN_STATE_FILE = OUT_DIR / "sn_state.json"
 
 CLOUDRUN_URL = "https://gemini-incidentops-605009415971.us-central1.run.app"
 SN_URL = "https://dev403416.service-now.com"
@@ -107,17 +109,42 @@ def get_secret(name: str) -> str:
     return subprocess.check_output(cmd, text=True).strip()
 
 
-def reset_cloudsql_duplicate_file() -> None:
+def reset_cloudsql_duplicate_file(proxy_port: int | None = None) -> None:
     print("[setup] Resetting Cloud SQL bankops schema and seeding duplicate_file scenario for today...")
+    env = os.environ.copy()
+    if proxy_port:
+        # Same database, user and password as backend/.env, but through a local Cloud SQL Auth Proxy, which
+        # connects with your Google login instead of an allow-listed IP address.
+        env_path = ROOT / "backend" / ".env"
+        url = ""
+        if env_path.exists():
+            for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+                line = raw_line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k, v = line.split("=", 1)
+                    if k.strip() == "POSTGRES_ADMIN_URL":
+                        url = v.strip().strip('"').strip("'")
+                        break
+        parts = urllib.parse.urlsplit(url)
+        netloc = parts.netloc.rsplit("@", 1)
+        creds = netloc[0] + "@" if len(netloc) == 2 else ""
+        # The proxy encrypts the link to Cloud SQL itself; the local hop to it is plain TCP.
+        query = [kv for kv in urllib.parse.parse_qsl(parts.query) if kv[0] != "sslmode"] + [("sslmode", "disable")]
+        env["PG_SETUP_ADMIN_URL"] = urllib.parse.urlunsplit(
+            parts._replace(netloc=f"{creds}127.0.0.1:{proxy_port}", query=urllib.parse.urlencode(query))
+        )
+        print(f"[setup] Using the Cloud SQL Auth Proxy on 127.0.0.1:{proxy_port}")
     subprocess.run(
         ["uv", "run", "--no-sync", "python", "scripts/pg_setup.py", "seed"],
         cwd=ROOT / "backend",
         check=True,
+        env=env,
     )
     subprocess.run(
         ["uv", "run", "--no-sync", "python", "scripts/pg_setup.py", "scenario", "duplicate_file"],
         cwd=ROOT / "backend",
         check=True,
+        env=env,
     )
 
 
@@ -430,8 +457,154 @@ def fetch_servicenow_incident(sn_pw: str, sys_id: str) -> dict[str, Any]:
     return resp.json()["result"]
 
 
+SN_LIST_URL = (
+    f"{SN_URL}/incident_list.do?"
+    f"sysparm_query=assignment_group.name%3D{urllib.parse.quote(SN_GROUP_NAME)}%5EORDERBYDESCsys_created_on"
+)
+
+
+def _sn_is_authenticated(page: Any) -> bool:
+    """Return True when the active Playwright page holds an authenticated ServiceNow session."""
+    url = (page.url or "").lower()
+    if not url.startswith(SN_URL.lower()):
+        return False
+    if any(tok in url for tok in ("login", "auth_redirect", "saml", "logout")):
+        return False
+    try:
+        if page.locator("input#user_name, input[name='user_name'], button#sysverb_login").count() > 0:
+            return False
+        title = (page.title() or "").lower()
+        if "hibernat" in title or "log in" in title:
+            return False
+    except Exception:
+        return False
+    return url.rstrip("/") == SN_URL.lower() or any(
+        tok in url for tok in ("incident", "nav_to", "navpage", "home", "now/", "welcome")
+    )
+
+
+def _sn_content_target(page: Any) -> Any:
+    """Return ServiceNow main content frame when wrapped in Polaris, otherwise the page itself."""
+    return page.frame(name="gsft_main") or page
+
+
+def _apply_sn_zoom(page: Any, zoom: float = 1.18) -> None:
+    """Scale classic ServiceNow form/list typography slightly for legible 1080p capture."""
+    try:
+        target = _sn_content_target(page)
+        target.evaluate(
+            "(z) => { if (document.documentElement) document.documentElement.style.zoom = String(z); }",
+            zoom,
+        )
+    except Exception:
+        pass
+
+
+def _open_sn_page(page: Any, url: str, zoom: float = 1.18) -> bool:
+    """Navigate to a ServiceNow URL and verify the UI session stayed authenticated."""
+    try:
+        page.goto(url, wait_until="domcontentloaded", timeout=35000)
+        page.wait_for_timeout(700)
+        if not _sn_is_authenticated(page):
+            return False
+        _apply_sn_zoom(page, zoom)
+        return True
+    except Exception as exc:
+        print(f"[sn-ui] Navigation fallback triggered for {url}: {exc}")
+        return False
+
+
+def ensure_servicenow_ui_session(refresh: bool = False, interactive: bool = True) -> bool:
+    """Verify saved ServiceNow UI storage_state or open Chromium once for interactive login."""
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    with sync_playwright() as p:
+        if SN_STATE_FILE.exists() and not refresh:
+            browser = p.chromium.launch(headless=True)
+            try:
+                ctx = browser.new_context(
+                    viewport={"width": 1920, "height": 1080},
+                    storage_state=str(SN_STATE_FILE),
+                )
+                page = ctx.new_page()
+                if _open_sn_page(page, SN_LIST_URL, zoom=1.0):
+                    ctx.storage_state(path=str(SN_STATE_FILE))
+                    print(f"[sn-auth] Verified saved ServiceNow UI session: {SN_STATE_FILE}")
+                    return True
+                print("[sn-auth] Saved ServiceNow UI session expired or redirected to login.")
+            finally:
+                browser.close()
+
+        if not interactive:
+            return False
+
+        print("[sn-auth] Opening Chrome for one-time ServiceNow PDI UI sign-in...")
+        print(f"[sn-auth] Target queue: {SN_LIST_URL}")
+        print("[sn-auth] Waiting up to 300s for sign-in to complete...")
+        browser = p.chromium.launch(headless=False)
+        try:
+            ctx = browser.new_context(viewport={"width": 1366, "height": 860})
+            page = ctx.new_page()
+            page.goto(SN_LIST_URL, wait_until="domcontentloaded", timeout=45000)
+            try:
+                page.bring_to_front()
+            except Exception:
+                pass
+            deadline = time.monotonic() + 300.0
+            logged_in = False
+            while time.monotonic() < deadline:
+                if page.is_closed():
+                    print("[sn-auth] Browser window closed before sign-in completed.")
+                    return False
+                if _sn_is_authenticated(page):
+                    page.wait_for_timeout(1500)
+                    if "incident_list.do" not in (page.url or "").lower():
+                        page.goto(SN_LIST_URL, wait_until="domcontentloaded", timeout=35000)
+                        page.wait_for_timeout(1200)
+                    if _sn_is_authenticated(page):
+                        logged_in = True
+                        break
+                time.sleep(1.0)
+            if not logged_in:
+                print("[sn-auth] Timed out waiting for ServiceNow UI sign-in.")
+                return False
+            ctx.storage_state(path=str(SN_STATE_FILE))
+            print(f"[sn-auth] Saved ServiceNow UI session to {SN_STATE_FILE}")
+            return True
+        finally:
+            browser.close()
+
+
+def _build_browser_storage_state(op_key: str, use_sn_ui: bool) -> dict[str, Any]:
+    """Assemble in-memory Playwright storage_state (ServiceNow cookies + Cloud Run localStorage)."""
+    state: dict[str, Any] = {"cookies": [], "origins": []}
+    if use_sn_ui and SN_STATE_FILE.exists():
+        loaded = json.loads(SN_STATE_FILE.read_text(encoding="utf-8"))
+        state["cookies"] = list(loaded.get("cookies", []))
+        state["origins"] = list(loaded.get("origins", []))
+    # Pre-seed operator key and SRE name for Cloud Run without mutating SN_STATE_FILE on disk.
+    state["origins"] = [o for o in state["origins"] if o.get("origin") != CLOUDRUN_URL]
+    state["origins"].append(
+        {
+            "origin": CLOUDRUN_URL,
+            "localStorage": [
+                {"name": "incidentops_operator_key", "value": op_key},
+                {"name": "incidentops_approver", "value": "Alex (On-Call SRE)"},
+                {"name": "incidentops_name", "value": "Alex"},
+                {"name": "incidentops_project", "value": "ALL"},
+                {"name": "incidentops_lang", "value": ROOM_LANGUAGE},
+            ],
+        }
+    )
+    return state
+
+
 def record_browser_session(
-    audio_info: dict[str, dict[str, Any]], sn_pw: str, op_key: str, mic_wav: Path, mic_dur: float
+    audio_info: dict[str, dict[str, Any]],
+    sn_pw: str,
+    op_key: str,
+    mic_wav: Path,
+    mic_dur: float,
+    use_sn_ui: bool = True,
 ) -> tuple[Path, list[dict[str, Any]], "LiveAudioCapture", list[dict[str, Any]], float | None]:
     VIDEO_RAW_DIR.mkdir(parents=True, exist_ok=True)
     for old in VIDEO_RAW_DIR.glob("*.webm"):
@@ -459,6 +632,7 @@ def record_browser_session(
             record_video_dir=str(VIDEO_RAW_DIR),
             record_video_size={"width": 1920, "height": 1080},
             permissions=["microphone"],
+            storage_state=_build_browser_storage_state(op_key, use_sn_ui),
         )
         page = context.new_page()
         video = page.video
@@ -525,19 +699,38 @@ def record_browser_session(
         sn_sys_id = sn_ticket["sys_id"]
         print(f"[sn] Created ServiceNow ticket {sn_num} ({sn_sys_id})")
 
-        sn_new_uri = write_stage_card(
-            badge=f"LIVE SERVICENOW PDI • {SN_URL}",
-            title=f"New ServiceNow Incident: {sn_num}",
-            subtitle=f"AutoSys P1 Batch Fail: AUTOSYS_EOD_SETTLEMENT exited with code 2 (Business date {today})",
-            cards=[
-                ("Ticket Number", sn_num, f"Assignment group: {SN_GROUP_NAME}"),
-                ("Initial State", "New (1)", "Waiting for IncidentOps poller on Cloud Run"),
-                ("Action", "Polling Cloud Run...", "POST /api/servicenow/poll -> triage & link"),
-            ],
-            footer="IncidentOps links the live ServiceNow sys_id and updates ServiceNow automatically.",
-        )
-        page.goto(sn_new_uri, wait_until="load")
-        time.sleep(1.5)
+        sn_form_url = f"{SN_URL}/incident.do?sys_id={sn_sys_id}"
+        sn_ui_active = bool(use_sn_ui and _open_sn_page(page, SN_LIST_URL))
+        if sn_ui_active:
+            time.sleep(1.3)
+            sn_target = _sn_content_target(page)
+            row_link = sn_target.locator("a", has_text=sn_num)
+            if row_link.count():
+                row_link.first.click()
+                page.wait_for_load_state("domcontentloaded", timeout=25000)
+                page.wait_for_timeout(700)
+                if _sn_is_authenticated(page):
+                    _apply_sn_zoom(page, 1.18)
+                else:
+                    sn_ui_active = False
+            else:
+                sn_ui_active = _open_sn_page(page, sn_form_url)
+            if sn_ui_active:
+                time.sleep(1.2)
+        if not sn_ui_active:
+            sn_new_uri = write_stage_card(
+                badge=f"LIVE SERVICENOW PDI • {SN_URL}",
+                title=f"New ServiceNow Incident: {sn_num}",
+                subtitle=f"AutoSys P1 Batch Fail: AUTOSYS_EOD_SETTLEMENT exited with code 2 (Business date {today})",
+                cards=[
+                    ("Ticket Number", sn_num, f"Assignment group: {SN_GROUP_NAME}"),
+                    ("Initial State", "New (1)", "Waiting for IncidentOps poller on Cloud Run"),
+                    ("Action", "Polling Cloud Run...", "POST /api/servicenow/poll -> triage & link"),
+                ],
+                footer="IncidentOps links the live ServiceNow sys_id and updates ServiceNow automatically.",
+            )
+            page.goto(sn_new_uri, wait_until="load")
+            time.sleep(1.5)
 
         poll_resp = httpx.post(
             f"{CLOUDRUN_URL}/api/servicenow/poll",
@@ -558,35 +751,46 @@ def record_browser_session(
         print(f"[cloudrun] Polled {sn_num} -> incident {incident_id}")
 
         sn_live_after_poll = fetch_servicenow_incident(sn_pw, sn_sys_id)
-        sn_inprog_uri = write_stage_card(
-            badge=f"LIVE SERVICENOW PDI • {SN_URL}",
-            title=f"{sn_num} Linked & In Progress",
-            subtitle=f"IncidentOps created workflow {incident_id or 'INCOPS'} and posted initial diagnosis back to ServiceNow.",
-            cards=[
-                ("Ticket Number", sn_num, f"State: {sn_live_after_poll['state']['display_value']}"),
-                ("Assignment Group", SN_GROUP_NAME, "Two-way sync active"),
-                ("Latest Work Note", "Auto-triaged & RCA started", "Live updates posted at every workflow milestone"),
-            ],
-            footer="Switching to the IncidentOps Console on Cloud Run...",
-        )
-        page.goto(sn_inprog_uri, wait_until="load")
+        if sn_ui_active:
+            wait_for(
+                lambda: fetch_servicenow_incident(sn_pw, sn_sys_id)["state"]["display_value"] != "New",
+                timeout=6.0,
+                step=0.6,
+            )
+            sn_ui_active = _open_sn_page(page, sn_form_url)
+            if sn_ui_active:
+                page.wait_for_timeout(700)
+                page.mouse.wheel(0, 260)
+        if not sn_ui_active:
+            sn_inprog_uri = write_stage_card(
+                badge=f"LIVE SERVICENOW PDI • {SN_URL}",
+                title=f"{sn_num} Linked & In Progress",
+                subtitle=f"IncidentOps created workflow {incident_id or 'INCOPS'} and posted initial diagnosis back to ServiceNow.",
+                cards=[
+                    ("Ticket Number", sn_num, f"State: {sn_live_after_poll['state']['display_value']}"),
+                    ("Assignment Group", SN_GROUP_NAME, "Two-way sync active"),
+                    ("Latest Work Note", "Auto-triaged & RCA started", "Live updates posted at every workflow milestone"),
+                ],
+                footer="Switching to the IncidentOps Console on Cloud Run...",
+            )
+            page.goto(sn_inprog_uri, wait_until="load")
         wait_until(t0, s1 + audio_info["01_servicenow_intake"]["duration"] + 0.8)
 
         # ------------------------------------------------------------------ 02_rag_diagnosis
         s2 = begin_scene("02_rag_diagnosis")
-        # Pre-seed operator key and SRE name in localStorage so no browser prompts interrupt recording.
-        page.goto(CLOUDRUN_URL, wait_until="domcontentloaded")
-        page.evaluate(
-            """([key, lang]) => {
-                localStorage.setItem('incidentops_operator_key', key);
-                localStorage.setItem('incidentops_approver', 'Alex (On-Call SRE)');
-                localStorage.setItem('incidentops_name', 'Alex');
-                localStorage.setItem('incidentops_project', 'ALL');
-                localStorage.setItem('incidentops_lang', lang);
-            }""",
-            [op_key, ROOM_LANGUAGE],
-        )
         page.goto(CLOUDRUN_URL, wait_until="networkidle")
+        if not page.evaluate("localStorage.getItem('incidentops_operator_key')"):
+            page.evaluate(
+                """([key, lang]) => {
+                    localStorage.setItem('incidentops_operator_key', key);
+                    localStorage.setItem('incidentops_approver', 'Alex (On-Call SRE)');
+                    localStorage.setItem('incidentops_name', 'Alex');
+                    localStorage.setItem('incidentops_project', 'ALL');
+                    localStorage.setItem('incidentops_lang', lang);
+                }""",
+                [op_key, ROOM_LANGUAGE],
+            )
+            page.goto(CLOUDRUN_URL, wait_until="networkidle")
         page.wait_for_selector("table.table tbody tr", timeout=20000)
         time.sleep(1.5)
 
@@ -602,13 +806,13 @@ def record_browser_session(
         if ev_btn.count():
             ev_btn.first.click()
             time.sleep(1.2)
-            page.mouse.wheel(0, 380)
+            page.mouse.wheel(0, 560)
         wait_until(t0, s2 + audio_info["02_rag_diagnosis"]["duration"] + 0.8)
 
         # ------------------------------------------------------------------ 03_war_room
         # One narrated line, then the narrator is silent and the real Gemini Live voice carries the scene.
         s3 = begin_scene("03_war_room")
-        page.mouse.wheel(0, -380)
+        page.mouse.wheel(0, -560)
         wait_until(t0, s3 + audio_info["03_war_room"]["duration"] + 0.3)
         page.locator("button", has_text="Open War Room").first.click()
         panel = page.locator("aside[aria-label='War Room']")
@@ -690,20 +894,39 @@ def record_browser_session(
 
         # ------------------------------------------------------------------ 05_servicenow_resolved
         s5 = begin_scene("05_servicenow_resolved")
-        sn_final = fetch_servicenow_incident(sn_pw, sn_sys_id)
-        sn_done_uri = write_stage_card(
-            badge=f"LIVE SERVICENOW PDI • AUTO-UPDATED",
-            title=f"{sn_num} Resolved in ServiceNow",
-            subtitle="IncidentOps closed the loop directly in ServiceNow with resolution codes and live post-check audit details.",
-            cards=[
-                ("Ticket State", sn_final["state"]["display_value"], f"Resolved at: {sn_final['resolved_at']['display_value'] or 'just now'}"),
-                ("Resolution Code", sn_final["close_code"]["display_value"] or "Solution provided", "Required ServiceNow ITIL close code set"),
-                ("Close Notes", (sn_final["close_notes"]["display_value"] or "Post-check passed")[:180], "Synced automatically from live Cloud SQL check"),
-            ],
-            footer="Zero manual ticket updates needed by the on-call engineer.",
-        )
-        page.goto(sn_done_uri, wait_until="load")
-        wait_until(t0, s5 + audio_info["05_servicenow_resolved"]["duration"] + 0.8)
+        sn_final: dict[str, Any] = {}
+        for _ in range(8):
+            sn_final = fetch_servicenow_incident(sn_pw, sn_sys_id)
+            if "resolv" in (sn_final.get("state", {}).get("display_value") or "").lower():
+                break
+            time.sleep(0.7)
+
+        sn_resolved_ui = bool(use_sn_ui and _open_sn_page(page, f"{SN_URL}/incident.do?sys_id={sn_sys_id}"))
+        if sn_resolved_ui:
+            page.wait_for_timeout(1000)
+            sn_target = _sn_content_target(page)
+            res_tab = sn_target.locator(
+                "span.tab_caption_text, .tabs2_tab, [role='tab']",
+                has_text="Resolution Information",
+            )
+            if res_tab.count():
+                res_tab.first.click()
+                page.wait_for_timeout(600)
+            page.mouse.wheel(0, 260)
+        else:
+            sn_done_uri = write_stage_card(
+                badge="LIVE SERVICENOW PDI • AUTO-UPDATED",
+                title=f"{sn_num} Resolved in ServiceNow",
+                subtitle="IncidentOps closed the loop directly in ServiceNow with resolution codes and live post-check audit details.",
+                cards=[
+                    ("Ticket State", sn_final["state"]["display_value"], f"Resolved at: {sn_final['resolved_at']['display_value'] or 'just now'}"),
+                    ("Resolution Code", sn_final["close_code"]["display_value"] or "Solution provided", "Required ServiceNow ITIL close code set"),
+                    ("Close Notes", (sn_final["close_notes"]["display_value"] or "Post-check passed")[:180], "Synced automatically from live Cloud SQL check"),
+                ],
+                footer="Zero manual ticket updates needed by the on-call engineer.",
+            )
+            page.goto(sn_done_uri, wait_until="load")
+        wait_until(t0, s5 + max(audio_info["05_servicenow_resolved"]["duration"] + 1.0, 5.5))
 
         # ------------------------------------------------------------------ 06_enterprise_outro
         s6 = begin_scene("06_enterprise_outro")
@@ -862,14 +1085,42 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--skip-tts", action="store_true", help="Reuse cached scene MP3s in demo_output/audio/")
     parser.add_argument("--skip-pg-reset", action="store_true", help="Do not reset Cloud SQL bankops before recording")
+    parser.add_argument("--pg-proxy-port", type=int, default=None,
+                        help="Reset Cloud SQL through a local Cloud SQL Auth Proxy on this port (no IP allow-list needed)")
+    parser.add_argument(
+        "--sn-auth-only",
+        action="store_true",
+        help="Open Chromium to verify or capture ServiceNow UI login session (demo_output/sn_state.json) and exit",
+    )
+    parser.add_argument(
+        "--refresh-sn-auth",
+        action="store_true",
+        help="Force interactive ServiceNow UI re-login and refresh demo_output/sn_state.json",
+    )
+    parser.add_argument(
+        "--no-sn-ui",
+        action="store_true",
+        help="Use summary stage cards instead of live ServiceNow PDI UI captures",
+    )
     args = parser.parse_args()
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
+    if args.sn_auth_only:
+        ok = ensure_servicenow_ui_session(refresh=args.refresh_sn_auth, interactive=True)
+        return 0 if ok else 1
+
+    use_sn_ui = not args.no_sn_ui
+    if use_sn_ui:
+        ok = ensure_servicenow_ui_session(refresh=args.refresh_sn_auth, interactive=True)
+        if not ok:
+            print("[sn-auth] Live ServiceNow UI session unavailable; falling back to summary stage cards.")
+            use_sn_ui = False
+
     ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
     audio_info = synthesize_audio(ffmpeg_exe, skip_existing=args.skip_tts)
 
     if not args.skip_pg_reset:
-        reset_cloudsql_duplicate_file()
+        reset_cloudsql_duplicate_file(args.pg_proxy_port)
 
     sn_pw = get_secret("servicenow-pdi-password")
     op_key = get_secret("incidentops-operator-api-key")
@@ -878,7 +1129,7 @@ def main() -> int:
     mic_dur = probe_duration(ffmpeg_exe, mic_wav)
 
     raw_webm, timeline, live, extra_captions, mic_start = record_browser_session(
-        audio_info, sn_pw, op_key, mic_wav, mic_dur
+        audio_info, sn_pw, op_key, mic_wav, mic_dur, use_sn_ui=use_sn_ui
     )
     live_wav = AUDIO_DIR / "gemini_live_capture.wav"
     has_live = live.write_wav(live_wav)

@@ -27,6 +27,7 @@ Usage (from backend/, PowerShell):
 import argparse
 import datetime as dt
 import json
+import os
 import secrets
 import sys
 import urllib.request
@@ -262,7 +263,8 @@ _LAST = ["Nair", "Menon", "Iyer", "Sharma", "Pillai", "Rao", "Thomas", "Varghese
 
 
 def admin_url() -> str:
-    url = dotenv_values(ENV_FILE).get("POSTGRES_ADMIN_URL")
+    # PG_SETUP_ADMIN_URL (environment) wins, e.g. the same URL pointed at a local Cloud SQL Auth Proxy.
+    url = os.environ.get("PG_SETUP_ADMIN_URL") or dotenv_values(ENV_FILE).get("POSTGRES_ADMIN_URL")
     if not url:
         sys.exit("POSTGRES_ADMIN_URL is not set in backend/.env")
     return url
