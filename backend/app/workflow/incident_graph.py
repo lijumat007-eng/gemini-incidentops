@@ -225,6 +225,10 @@ class IncidentWorkflowGraph:
         await self._audit(incident.id, stage, "adk-graph", "stage_failed", {"error": incident.last_error})
         return incident
 
+    def screen_input(self, text: str, what: str) -> str:
+        """Model Armor screening of human input, without the incident's lock (raises PermissionError)."""
+        return self._screen_text(text, what)[0]
+
     def _screen_text(self, text: str, what: str) -> tuple[str, list[str]]:
         verdict = self.armor.inspect_and_sanitize(text)
         if not verdict.allowed:
@@ -989,6 +993,9 @@ class IncidentWorkflowGraph:
         from app.agents.voice_war_room import normalize_language
 
         lang = normalize_language(language_hint)
+        current = self.store.get_incident(incident_id)
+        if not current or not current.voice_turns:
+            return None  # nothing to localize; and don't wait for a diagnosis that is still running
         async with self._locks[incident_id]:
             incident = self.store.get_incident(incident_id)
             if not incident or not incident.voice_turns:

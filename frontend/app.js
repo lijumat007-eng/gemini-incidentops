@@ -324,6 +324,48 @@ function NewIncidentModal({ projects, activeProjectId, onClose, onCreated }) {
    Dashboard
    ===================================================================== */
 
+function formatMinutes(m) {
+  if (m == null) return "—";
+  if (m < 1) return "under 1 min";
+  if (m < 60) return `${Math.round(m)} min`;
+  const h = Math.floor(m / 60), r = Math.round(m % 60);
+  return r ? `${h} h ${r} min` : `${h} h`;
+}
+
+/* Median time to resolution: what IncidentOps resolved vs. what people resolved in ServiceNow without it. */
+function ResolutionTime({ activeProjectId, resolvedCount }) {
+  const [m, setM] = useState(null);
+  useEffect(() => {
+    const q = activeProjectId && activeProjectId !== "ALL" ? `?project_id=${encodeURIComponent(activeProjectId)}` : "";
+    fetch(`/api/metrics/resolution${q}`).then((r) => (r.ok ? r.json() : null)).then(setM).catch(() => setM(null));
+  }, [activeProjectId, resolvedCount]);
+  if (!m || !m.incidentops.count) return null;
+  const plural = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
+  return (
+    <div className="resolution" aria-label="Median time to resolution">
+      <div className="res-item">
+        <div className="res-label">With IncidentOps</div>
+        <div className="res-value">{formatMinutes(m.incidentops.median_minutes)}</div>
+        <div className="res-sub">median of {plural(m.incidentops.count, "incident")}</div>
+      </div>
+      {m.manual.count > 0 && (
+        <div className="res-item">
+          <div className="res-label">Resolved manually in ServiceNow</div>
+          <div className="res-value">{formatMinutes(m.manual.median_minutes)}</div>
+          <div className="res-sub">median of {plural(m.manual.count, "ticket")}</div>
+        </div>
+      )}
+      {m.speedup && m.speedup > 1 && (
+        <div className="res-item">
+          <div className="res-label">Faster</div>
+          <div className="res-value">{m.speedup}×</div>
+          <div className="res-sub">median time to resolution</div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function Dashboard({ incidents, activeProjectId, projects, onOpen, onNew, onDemo, servicenowError, servicenowUrl }) {
   const [view, setView] = useState("open");      // open | resolved | all
   const [focus, setFocus] = useState(null);      // approval | discussion | person | null
@@ -376,6 +418,8 @@ function Dashboard({ incidents, activeProjectId, projects, onOpen, onNew, onDemo
           )}
         </div>
       )}
+
+      <ResolutionTime activeProjectId={activeProjectId} resolvedCount={incidents.filter((i) => i.status === "VERIFIED_RESOLVED").length} />
 
       {chips.length > 0 ? (
         <div className="attention">
@@ -695,7 +739,14 @@ function NextAction({ incident, card, onOpenWarRoom, onRefresh, onPreviewEmail }
       break;
 
     default:
-      body = (<><h2>Analyzing…</h2><p className="lead">Gathering evidence and preparing a first diagnosis.</p></>);
+      body = (
+        <>
+          <h2>Analyzing…</h2>
+          <p className="lead">Gathering evidence and preparing a first diagnosis.</p>
+          <button className="btn" onClick={onOpenWarRoom}>Join the War Room now</button>
+          <p className="small muted" style={{ marginTop: 8 }}>The assistant will announce the diagnosis to the room as soon as it’s ready.</p>
+        </>
+      );
   }
 
   return (
@@ -984,9 +1035,10 @@ function WarRoomPanel({ incident, project, onClose, onIncidentUpdated }) {
   const [participants, setParticipants] = useState([]);
   const [screenSharer, setScreenSharer] = useState(null);
   const [remoteFrame, setRemoteFrame] = useState(null);
-  const [sharing, setSharing] = useState(false);
+  const [sharing, setSharing] = useState(false); // false | "screen" | "camera"
   const [liveFeatures, setLiveFeatures] = useState(null);
   const shareRef = useRef(null); // { stream, timer, video, canvas }
+  const previewRef = useRef(null); // my own camera, so I can aim it
   const meRef = useRef(null);
   const serverLangRef = useRef(null);
 
@@ -1120,18 +1172,28 @@ function WarRoomPanel({ incident, project, onClose, onIncidentUpdated }) {
     }
   };
 
-  // Share this screen with the room and with Gemini Live: ~1 downscaled JPEG frame per second.
-  const startShare = async () => {
-    if (!navigator.mediaDevices?.getDisplayMedia) { notice("Screen sharing isn’t supported in this browser."); return; }
+  // Share this screen (or a phone's back camera, pointed at a monitor or console) with the room and with Gemini
+  // Live: ~1 downscaled JPEG frame per second.
+  const startShare = async (kind = "screen") => {
+    const camera = kind === "camera";
+    if (camera ? !navigator.mediaDevices?.getUserMedia : !navigator.mediaDevices?.getDisplayMedia) {
+      notice(camera ? "The camera needs a secure (https) page in a browser that supports it." : "Screen sharing isn’t supported in this browser.");
+      return;
+    }
     if (screenSharer && screenSharer.id !== meRef.current?.id) { notice(`${screenSharer.name} is already sharing.`); return; }
+    if (shareRef.current) stopShare();
     let stream;
     try {
-      stream = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: 5 }, audio: false });
+      stream = camera
+        ? await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false })
+        : await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: 5 }, audio: false });
     } catch (err) {
-      return; // the person cancelled the picker
+      if (camera && err?.name !== "NotAllowedError") notice("Couldn’t open the camera.");
+      return; // the person cancelled the picker or refused the camera
     }
     const video = document.createElement("video");
     video.muted = true;
+    video.playsInline = true; // iOS only plays inline video
     video.srcObject = stream;
     await video.play().catch(() => {});
     const canvas = document.createElement("canvas");
@@ -1141,15 +1203,24 @@ function WarRoomPanel({ incident, project, onClose, onIncidentUpdated }) {
       canvas.width = Math.round(video.videoWidth * scale);
       canvas.height = Math.round(video.videoHeight * scale);
       canvas.getContext("2d").drawImage(video, 0, 0, canvas.width, canvas.height);
-      const dataUrl = canvas.toDataURL("image/jpeg", 0.6);
+      const dataUrl = canvas.toDataURL("image/jpeg", camera ? 0.75 : 0.6); // a photo of text needs more detail
       wsRef.current.send(JSON.stringify({ type: "video_frame", data: dataUrl.slice(dataUrl.indexOf(",") + 1) }));
     };
     stream.getVideoTracks()[0].addEventListener("ended", () => stopShare());
-    wsRef.current?.send(JSON.stringify({ type: "screen_share_start" }));
+    wsRef.current?.send(JSON.stringify({ type: "screen_share_start", kind }));
     shareRef.current = { stream, video, canvas, timer: setInterval(sendFrame, 1000) };
     setTimeout(sendFrame, 300);
-    setSharing(true);
+    setSharing(kind);
   };
+
+  useEffect(() => {
+    if (sharing === "camera" && previewRef.current && shareRef.current) {
+      previewRef.current.srcObject = shareRef.current.stream;
+      previewRef.current.play().catch(() => {});
+    }
+  }, [sharing]);
+  const canCamera = !!navigator.mediaDevices?.getUserMedia;
+  const canScreen = !!navigator.mediaDevices?.getDisplayMedia; // not on phones
 
   const whoLabel = (t) => {
     if (t.speaker === "bot") return "Assistant";
@@ -1222,13 +1293,13 @@ function WarRoomPanel({ incident, project, onClose, onIncidentUpdated }) {
       } else if (msg.type === "announcement") {
         notice(`📣 ${msg.text}`);
       } else if (msg.type === "screen_share_started") {
-        setScreenSharer(msg.participant);
-        if (msg.participant?.id !== meRef.current?.id) notice(`${msg.participant.name} is sharing their screen.`);
+        setScreenSharer({ ...msg.participant, kind: msg.kind || "screen" });
+        if (msg.participant?.id !== meRef.current?.id) notice(`${msg.participant.name} is sharing their ${msg.kind === "camera" ? "camera" : "screen"}.`);
       } else if (msg.type === "screen_share_stopped") {
         setScreenSharer(null);
         setRemoteFrame(null);
       } else if (msg.type === "screen_frame" && msg.data) {
-        setRemoteFrame({ name: msg.name, src: `data:image/jpeg;base64,${msg.data}` });
+        setRemoteFrame({ name: msg.name, kind: msg.kind || "screen", src: `data:image/jpeg;base64,${msg.data}` });
       } else if (msg.type === "mode_updated") {
         if (msg.language_hint && msg.language_hint !== langRef.current) {
           serverLangRef.current = msg.language_hint;
@@ -1384,7 +1455,8 @@ function WarRoomPanel({ incident, project, onClose, onIncidentUpdated }) {
 
   const auditTable = project?.remediation?.audit_table || "the audit table";
   const canAct = !["VERIFIED_RESOLVED", "EXECUTING"].includes(incident.status);
-  const suggestions = canAct ? [
+  const diagnosing = ["IN_PROGRESS", "TRIAGING", "ANALYZING"].includes(incident.status);
+  const suggestions = canAct && !diagnosing ? [
     `Check ${auditTable}`,
     "Show rollback plan on screen",
     ...(incident.status === "AWAITING_EMAIL_APPROVAL" ? [] : ["Send the fix for approval"]),
@@ -1491,7 +1563,7 @@ function WarRoomPanel({ incident, project, onClose, onIncidentUpdated }) {
       <div className="room-bar" aria-label="People in the War Room">
         {participants.map((p) => (
           <span key={p.id} className={`person ${screenSharer?.id === p.id ? "sharing" : ""}`} title={p.text_only ? "Text only" : "Voice"}>
-            {p.name}{p.id === me?.id ? " (you)" : ""}{screenSharer?.id === p.id ? " · 🖥" : ""}
+            {p.name}{p.id === me?.id ? " (you)" : ""}{screenSharer?.id === p.id ? (screenSharer.kind === "camera" ? " · 📷" : " · 🖥") : ""}
           </span>
         ))}
         <span className="person bot">Assistant</span>
@@ -1499,13 +1571,18 @@ function WarRoomPanel({ incident, project, onClose, onIncidentUpdated }) {
 
       {(remoteFrame && screenSharer && screenSharer.id !== me?.id) && (
         <div className="screen-view">
-          <div className="small muted">{remoteFrame.name}’s screen (the assistant sees it too)</div>
-          <img src={remoteFrame.src} alt={`${remoteFrame.name}'s shared screen`} />
+          <div className="small muted">{remoteFrame.name}’s {remoteFrame.kind === "camera" ? "camera" : "screen"} (the assistant sees it too)</div>
+          <img src={remoteFrame.src} alt={`${remoteFrame.name}'s shared ${remoteFrame.kind === "camera" ? "camera" : "screen"}`} />
         </div>
       )}
       {sharing && (
         <div className="screen-view mine">
-          <span className="small">You are sharing your screen with the room and the assistant.</span>
+          {sharing === "camera" && <video ref={previewRef} className="camera-preview" muted playsInline autoPlay aria-label="Your camera" />}
+          <span className="small">
+            {sharing === "camera"
+              ? "Point your camera at the error. Hold it steady; the room and the assistant see about one frame a second."
+              : "You are sharing your screen with the room and the assistant."}
+          </span>
           <button className="btn btn-ghost" onClick={() => stopShare()}>Stop sharing</button>
         </div>
       )}
@@ -1549,16 +1626,30 @@ function WarRoomPanel({ incident, project, onClose, onIncidentUpdated }) {
             <button type="button" className={`btn btn-icon ${listening ? "mic-on" : ""}`} onClick={toggleMic} disabled={!canAct} aria-label={listening ? "Stop microphone" : "Speak"} title={listening ? "Stop" : "Speak"}>
               🎙
             </button>
-            <button
-              type="button"
-              className={`btn btn-icon ${sharing ? "mic-on" : ""}`}
-              onClick={() => (sharing ? stopShare() : startShare())}
-              disabled={!canAct || (screenSharer && screenSharer.id !== me?.id)}
-              aria-label={sharing ? "Stop sharing your screen" : "Share your screen"}
-              title={sharing ? "Stop sharing" : screenSharer && screenSharer.id !== me?.id ? `${screenSharer.name} is sharing` : "Share your screen with the room and the assistant"}
-            >
-              🖥
-            </button>
+            {canScreen && (
+              <button
+                type="button"
+                className={`btn btn-icon ${sharing === "screen" ? "mic-on" : ""}`}
+                onClick={() => (sharing === "screen" ? stopShare() : startShare("screen"))}
+                disabled={!canAct || (screenSharer && screenSharer.id !== me?.id)}
+                aria-label={sharing === "screen" ? "Stop sharing your screen" : "Share your screen"}
+                title={sharing === "screen" ? "Stop sharing" : screenSharer && screenSharer.id !== me?.id ? `${screenSharer.name} is sharing` : "Share your screen with the room and the assistant"}
+              >
+                🖥
+              </button>
+            )}
+            {canCamera && (
+              <button
+                type="button"
+                className={`btn btn-icon ${sharing === "camera" ? "mic-on" : ""}`}
+                onClick={() => (sharing === "camera" ? stopShare() : startShare("camera"))}
+                disabled={!canAct || (screenSharer && screenSharer.id !== me?.id)}
+                aria-label={sharing === "camera" ? "Stop sharing your camera" : "Share your camera"}
+                title={sharing === "camera" ? "Stop sharing" : screenSharer && screenSharer.id !== me?.id ? `${screenSharer.name} is sharing` : "Point your phone camera at a monitor or console; the room and the assistant see it"}
+              >
+                📷
+              </button>
+            )}
             {pttMode && listening && (
               <button
                 type="button"
@@ -1830,7 +1921,9 @@ function App() {
 
   const openWarRoom = async () => {
     if (!selected) return;
-    if (selected.status !== "VOICE_BRIDGE_ACTIVE") {
+    // While the diagnosis is still running, just join the room: moving the incident would interrupt the analysis.
+    const analysing = ["IN_PROGRESS", "TRIAGING", "ANALYZING"].includes(selected.status);
+    if (selected.status !== "VOICE_BRIDGE_ACTIVE" && !analysing) {
       const res = await fetch(`/api/incidents/${selected.id}/open-war-room`, { method: "POST" });
       if (!res.ok) { window.alert(await errorText(res)); return; }
       await fetchAll();

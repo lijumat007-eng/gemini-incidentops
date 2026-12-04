@@ -35,6 +35,12 @@ def language_rule(language_hint: str | None) -> str:
     )
 
 
+def diagnosis_running(incident: IncidentRecord) -> bool:
+    """True while triage / root-cause analysis has not produced a finding (people may join the War Room early)."""
+    status = getattr(incident.status, "value", incident.status)
+    return status in ("IN_PROGRESS", "TRIAGING", "ANALYZING")
+
+
 class VoiceWarRoomBridge:
     """
     Manages Gemini Live (gemini-3.8-live) War Room sessions:
@@ -97,7 +103,14 @@ class VoiceWarRoomBridge:
             )
             +
             "Remember: voice approves diagnosis only; mutating PRs require explicit Email HITL click approval.\n"
-            f"Incident: {incident.servicenow_number or incident.id} | Project: {incident.project_id} | Job: {incident.job_id}\n"
+            + (
+                "The automated diagnosis is STILL RUNNING: there is no confirmed root cause yet. Do not guess one "
+                "and do not propose or send a fix. Tell the room it is in progress and that you will announce the "
+                "finding the moment it is ready. Until then your tools are not available; you can look at what "
+                "people share from their screen or phone camera and talk through what they know.\n"
+                if diagnosis_running(incident) else ""
+            )
+            + f"Incident: {incident.servicenow_number or incident.id} | Project: {incident.project_id} | Job: {incident.job_id}\n"
             f"Top Hypothesis ({int((top_hyp.confidence if top_hyp else 0.5) * 100)}%): "
             f"{top_hyp.title if top_hyp else incident.title} — {top_hyp.summary if top_hyp else incident.description}\n"
             f"Verified Evidence:\n{ev_lines}\n"
@@ -350,7 +363,10 @@ NARRATED_ACTIONS = {
     "audit_table_checked", "rca_email_sent", "proposal_blocked", "pr_approved", "email_pr_rejected",
     "resolved_and_card_drafted", "remedy_changed", "direct_to_approval", "stage_failed",
     "reassignment_suggested", "reassigned", "ticket_closed_in_servicenow", "ticket_reassigned_in_servicenow",
+    "initial_rca", "initial_rca_auto_clear",
 }
+# Findings worth interrupting for: the assistant breaks into the conversation to announce them right away.
+PRIORITY_ACTIONS = {"initial_rca", "initial_rca_auto_clear"}
 
 
 def _pretty(name: str) -> str:
@@ -392,4 +408,13 @@ def narrate_event(action: str, actor: str, details: dict) -> str | None:
         return f"The ticket was reassigned to {d.get('to_group')} in ServiceNow, so IncidentOps handed it off."
     if action == "stage_failed":
         return f"A workflow step failed: {d.get('error', 'unknown error')}."
+    if action in PRIORITY_ACTIONS:
+        finding = d.get("finding")
+        if not finding:
+            return None
+        conf = d.get("confidence")
+        text = f"The diagnosis just finished: {finding}" + (f" ({conf}% confidence)." if conf is not None else ".")
+        if d.get("remedy"):
+            text += f" Recommended fix: {_pretty(d['remedy'])}."
+        return text
     return None

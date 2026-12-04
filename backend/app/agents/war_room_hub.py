@@ -16,6 +16,9 @@ the same incident could not hear each other's conversation with the assistant. N
   events that happen outside the room (an approval from the dashboard or email link, a blocked
   pre-check, a remedy change) via a listener on the workflow's audit trail.
 - **Room-wide language.** Changing the language changes it for the whole room.
+- **Join before the diagnosis is done.** The analysis holds the incident's lock for its whole run, so while
+  it runs the room never waits on it: what people say is saved in the background (in order) once it ends,
+  and the assistant's tools answer "still running" at once. The finding is announced the moment it lands.
 """
 import asyncio
 import base64
@@ -26,7 +29,13 @@ from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
 
 from app.agents.live_voice import LiveVoiceLink
-from app.agents.voice_war_room import NARRATED_ACTIONS, language_label, narrate_event
+from app.agents.voice_war_room import (
+    NARRATED_ACTIONS,
+    PRIORITY_ACTIONS,
+    diagnosis_running,
+    language_label,
+    narrate_event,
+)
 from app.models import InvalidStateError
 
 logger = logging.getLogger(__name__)
@@ -35,6 +44,7 @@ SendJson = Callable[[dict[str, Any]], Awaitable[None]]
 
 MAX_FRAME_BYTES = 400_000  # one downscaled JPEG frame
 MIN_FRAME_INTERVAL_SEC = 0.4  # at most ~2.5 frames/s per room reach Gemini
+PRIORITY_WAIT_FOR_SPEAKER_SEC = 4.0  # a priority finding waits at most this long for a person to finish speaking
 NARRATION_GAP_SEC = 3.0  # spoken announcements closer together than this are shown as text only
 MAX_NAME_LEN = 32
 
@@ -68,6 +78,7 @@ class WarRoom:
         self.live: LiveVoiceLink | None = None
         self.live_ok = False
         self.screen_sharer: str | None = None
+        self.share_kind = "screen"  # "screen" or "camera" (a phone's back camera pointed at a monitor or console)
         self.last_audio_from: str | None = None
         self.lock = asyncio.Lock()
         self._quiet = 0  # > 0 while the room itself is causing workflow events (no self-narration)
@@ -75,6 +86,7 @@ class WarRoom:
         self._share_ack_pending = False
         self._last_spoken_narration = 0.0
         self._tasks: set[asyncio.Task] = set()
+        self._writes: set[asyncio.Task] = set()  # transcript saves waiting for the diagnosis; never cancelled
 
     # ------------------------------------------------------------------ helpers
 
@@ -101,12 +113,15 @@ class WarRoom:
             payload = {**payload, "name": self._speaker_name()}
         await self.broadcast(payload)
 
-    async def presence(self, joined: str | None = None, left: str | None = None) -> None:
+    def sharer_public(self) -> dict[str, Any] | None:
         sharer = self.participants.get(self.screen_sharer or "")
+        return {**sharer.public(), "kind": self.share_kind} if sharer else None
+
+    async def presence(self, joined: str | None = None, left: str | None = None) -> None:
         await self.broadcast({
             "type": "presence",
             "participants": [p.public() for p in self.participants.values()],
-            "screen_sharer": sharer.public() if sharer else None,
+            "screen_sharer": self.sharer_public(),
             "joined": joined,
             "left": left,
         })
@@ -115,6 +130,16 @@ class WarRoom:
         task = asyncio.create_task(coro)
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
+
+    def _diagnosing(self) -> bool:
+        current = self.hub.store.get_incident(self.incident_id)
+        return current is not None and diagnosis_running(current)
+
+    def _save_later(self, coro: Any) -> None:
+        """Save once the running diagnosis releases the incident (asyncio.Lock is FIFO, so order is kept)."""
+        task = asyncio.create_task(coro)
+        self._writes.add(task)
+        task.add_done_callback(self._writes.discard)
 
     @property
     def anyone_listening(self) -> bool:
@@ -137,6 +162,9 @@ class WarRoom:
         )
 
     async def on_live_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        if self._diagnosing():
+            return {"error": "The automated diagnosis is still running, so the tools are not available yet. Tell "
+                             "the room you will check as soon as the finding is announced (in a minute or so)."}
         self._quiet += 1
         try:
             updated, result = await self.hub.graph.voice_tool(self.incident_id, name, args)
@@ -148,6 +176,13 @@ class WarRoom:
 
     async def on_transcript(self, speaker: str, text: str) -> None:
         name = "" if speaker == "bot" else self._speaker_name()
+        if self._diagnosing():
+            # Awaiting here would stall the Live session until the analysis ends.
+            self._save_later(self._record(speaker, text, name))
+            return
+        await self._record(speaker, text, name)
+
+    async def _record(self, speaker: str, text: str, name: str) -> None:
         try:
             updated = await self.hub.graph.record_spoken_transcript(
                 self.incident_id, speaker, text, language_hint=self.language, speaker_name=name
@@ -196,6 +231,10 @@ class WarRoom:
             self.language = language
         if self.live is not None and self.live_ok and await self._ask_live(p, text):
             return
+        if self._diagnosing():
+            await p.send_json({"type": "error", "message": "The diagnosis is still running; the assistant will "
+                                                           "announce it here in a moment. Ask again then."})
+            return
         # Offline / Live unavailable: the rule-based reply (data checks, audit check, remedy intents).
         self._quiet += 1
         try:
@@ -221,6 +260,15 @@ class WarRoom:
         """A typed War Room turn answered by Gemini Live, exactly like a spoken one: it can query the data, show
         panels and propose fixes with its tools. The turn is screened and recorded first. Returns False when
         Live can't take it (then the caller falls back to the rule-based reply)."""
+        if self._diagnosing():
+            clean = self.hub.graph.screen_input(text, "typed War Room turn")  # screened now, saved later
+            self._save_later(self._record_typed(p, clean))
+            sent = await self.live.speak(
+                f"{p.name} typed in the War Room: {clean}\nAnswer in {language_label(self.language)}."
+            )
+            if sent:
+                await p.send_json({"type": "live_thinking", "message": "Gemini Live is answering…"})
+            return sent
         updated = await self.hub.graph.record_spoken_transcript(
             self.incident_id, "sre", text, language_hint=self.language, speaker_name=p.name, channel="typed"
         )
@@ -233,25 +281,38 @@ class WarRoom:
             await p.send_json({"type": "live_thinking", "message": "Gemini Live is answering…"})
         return sent
 
-    async def start_screen_share(self, p: Participant) -> None:
+    async def _record_typed(self, p: Participant, text: str) -> None:
+        try:
+            updated = await self.hub.graph.record_spoken_transcript(
+                self.incident_id, "sre", text, language_hint=self.language, speaker_name=p.name, channel="typed"
+            )
+        except Exception as exc:
+            logger.warning("Could not save a typed War Room turn for %s: %s", self.incident_id, exc)
+            return
+        await self.broadcast({"type": "incident_updated", "incident": self.hub.public_incident(updated)})
+
+    async def start_screen_share(self, p: Participant, kind: str = "screen") -> None:
         current = self.participants.get(self.screen_sharer or "")
         if current is not None and current.id != p.id:
-            await p.send_json({"type": "error", "message": f"{current.name} is already sharing their screen."})
+            what = "camera" if self.share_kind == "camera" else "screen"
+            await p.send_json({"type": "error", "message": f"{current.name} is already sharing their {what}."})
             return
         self.screen_sharer = p.id
+        self.share_kind = "camera" if kind == "camera" else "screen"
         self._share_ack_pending = True
-        await self.broadcast({"type": "screen_share_started", "participant": p.public()})
+        await self.broadcast({"type": "screen_share_started", "participant": p.public(), "kind": self.share_kind})
         await self.presence()
 
     async def stop_screen_share(self, p: Participant, notify_model: bool = True) -> None:
         if self.screen_sharer != p.id:
             return
+        what = "camera" if self.share_kind == "camera" else "screen"
         self.screen_sharer = None
         self._share_ack_pending = False
         await self.broadcast({"type": "screen_share_stopped", "participant": p.public()})
         await self.presence()
         if notify_model:
-            await self.speak(f"[ROOM UPDATE] {p.name} stopped sharing their screen. Do not describe it any more; "
+            await self.speak(f"[ROOM UPDATE] {p.name} stopped sharing their {what}. Do not describe it any more; "
                              "reply with at most a few words.")
 
     async def video_frame(self, p: Participant, b64: str) -> None:
@@ -269,14 +330,23 @@ class WarRoom:
             return
         self._last_frame_at = now
         # The other participants see the shared screen too.
-        await self.broadcast({"type": "screen_frame", "from": p.id, "name": p.name, "data": b64}, exclude=p.id)
+        await self.broadcast({"type": "screen_frame", "from": p.id, "name": p.name, "data": b64,
+                              "kind": self.share_kind}, exclude=p.id)
         sent = self.live is not None and await self.live.send_video(frame)
         if sent and self._share_ack_pending:
             self._share_ack_pending = False
-            await self.speak(
-                f"[ROOM UPDATE] {p.name} is now sharing their screen with you (you receive it as video, about one "
-                "frame per second). In one or two sentences, say what you see that matters for this incident."
-            )
+            if self.share_kind == "camera":
+                await self.speak(
+                    f"[ROOM UPDATE] {p.name} is pointing their phone camera at something for you (you receive it as "
+                    "video, about one frame per second; it may be a monitor, console or printout, at an angle or "
+                    "blurry). In one or two sentences, read out the error text, job names or timestamps you can make "
+                    "out that matter for this incident; if it is too blurry to read, ask them to hold it steady closer."
+                )
+            else:
+                await self.speak(
+                    f"[ROOM UPDATE] {p.name} is now sharing their screen with you (you receive it as video, about one "
+                    "frame per second). In one or two sentences, say what you see that matters for this incident."
+                )
 
     # ------------------------------------------------------------------ narration
 
@@ -294,10 +364,16 @@ class WarRoom:
             await self.broadcast({"type": "incident_updated", "incident": self.hub.public_incident(current)})
         if action not in NARRATED_ACTIONS:
             return
+        priority = action in PRIORITY_ACTIONS
+        if priority and current is not None:
+            details = {**details, **_finding_details(current)}
         text = narrate_event(action, actor, details)
         if not text:
             return
-        await self.broadcast({"type": "announcement", "action": action, "text": text})
+        await self.broadcast({"type": "announcement", "action": action, "text": text, "priority": priority})
+        if priority:
+            await self._interrupt_with(text)
+            return
         now = time.monotonic()
         if now - self._last_spoken_narration < NARRATION_GAP_SEC:
             return
@@ -308,11 +384,38 @@ class WarRoom:
             record_transcript=True,
         )
 
+    async def _interrupt_with(self, text: str) -> None:
+        """Break into the conversation with a finding: the assistant stops whatever it is saying and announces
+        it now. A person who is mid-sentence gets a moment to finish first; talking over people is rude."""
+        deadline = time.monotonic() + PRIORITY_WAIT_FOR_SPEAKER_SEC
+        while self.live is not None and self.live.human_speaking and time.monotonic() < deadline:
+            await asyncio.sleep(0.2)
+        self._last_spoken_narration = time.monotonic()
+        await self.speak(
+            f"[PRIORITY ROOM UPDATE] {text} Interrupt what you are saying and announce this to the War Room now: "
+            f"start with a short phrase that you found it, then one or two short sentences, in "
+            f"{language_label(self.language)}. The diagnosis is now complete: from here on you may discuss this "
+            f"root cause and propose the fix when the room asks.",
+            record_transcript=True,
+        )
+
     async def close(self) -> None:
         for task in list(self._tasks):
             task.cancel()
         if self.live is not None:
             await self.live.close()
+
+
+def _finding_details(incident: Any) -> dict[str, Any]:
+    """The diagnosis result to announce: the top hypothesis, its confidence and the recommended remedy."""
+    top = incident.hypotheses[0] if getattr(incident, "hypotheses", None) else None
+    out: dict[str, Any] = {}
+    if top is not None:
+        out["finding"] = top.title
+        out["confidence"] = int(round(top.confidence * 100))
+    if getattr(incident, "recommended_remedy", None):
+        out["remedy"] = incident.recommended_remedy
+    return out
 
 
 class WarRoomHub:
@@ -376,7 +479,6 @@ class WarRoomHub:
                 room.live_ok = await room.live.connect()
 
         inc = self.store.get_incident(incident_id)
-        sharer = room.participants.get(room.screen_sharer or "")
         await send_json({
             "type": "session_ready",
             "model": self.settings.gemini_live_model,
@@ -388,7 +490,7 @@ class WarRoomHub:
             "incident": self.public_incident(inc),
             "you": participant.public(),
             "participants": [p.public() for p in room.participants.values()],
-            "screen_sharer": sharer.public() if sharer else None,
+            "screen_sharer": room.sharer_public(),
         })
         if room.live.enabled and not room.live_ok:
             await send_json({"type": "live_unavailable", "message": "Live voice unavailable; text replies only."})
@@ -397,7 +499,13 @@ class WarRoomHub:
         # The assistant speaks first: a briefing for the first person, a welcome and catch-up for the rest.
         if room.live_ok:
             lang = language_label(room.language)
-            if first and inc and inc.voice_turns:
+            if first and inc and diagnosis_running(inc):
+                await room.live.speak(
+                    f"Greet {participant.name} by name in {lang}, in one or two short sentences: the automated "
+                    "diagnosis is still running and you will announce the finding here the moment it is ready.",
+                    record_transcript=False,
+                )
+            elif first and inc and inc.voice_turns:
                 await room.live.speak(
                     f"Greet {participant.name} by name, concisely, and speak this opening briefing naturally "
                     f"in {lang}: {inc.voice_turns[-1].text}",

@@ -514,6 +514,11 @@ class LiveVoiceLink:
 
     # ------------------------------------------------------------------ events
 
+    @property
+    def human_speaking(self) -> bool:
+        """A participant is mid-utterance (their speech is being transcribed and the turn hasn't ended)."""
+        return bool(self._in_buf)
+
     def _end_turn(self) -> None:
         """The model turn ended (finished or interrupted): the next turn uses the flag its own request set."""
         self._turn_active = False

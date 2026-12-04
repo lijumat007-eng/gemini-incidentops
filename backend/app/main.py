@@ -22,6 +22,7 @@ from app.config_loader import ProjectConfig, ProjectRegistry
 from app.models import IncidentRecord, InvalidStateError, RemediationFailedError
 from app.tools.alert_mapping import AlertMappingError, AlertSourceConfig, get_path, load_alert_sources, map_alert
 from app.tools.servicenow_poller import ServiceNowPoller
+from app.tools.metrics import resolution_metrics
 from app.adk.showcase import seed_showcase_if_empty
 from app.adk.state_store import IncidentStateStore
 from app.store.database import IncidentStore
@@ -417,6 +418,11 @@ def create_app(custom_db_path: str | None = None, config_dir: str | Path | None 
     async def list_incidents():
         return [public_incident(i) for i in store.list_incidents()]
 
+    @app.get("/api/metrics/resolution")
+    async def get_resolution_metrics(project_id: str | None = None):
+        """Median time to resolution: incidents IncidentOps resolved vs. tickets resolved manually in ServiceNow."""
+        return resolution_metrics(store.list_incidents(), project_id=project_id or None)
+
     @app.get("/api/incidents/{incident_id}")
     async def get_incident(incident_id: str):
         inc = store.get_incident(incident_id)
@@ -594,7 +600,7 @@ def create_app(custom_db_path: str | None = None, config_dir: str | Path | None 
                     # The assistant is one shared speaker: stopping it stops it for everyone.
                     await room.broadcast({"type": "tts_cancelled", "reason": "user_barge_in", "by": me.name})
                 elif msg_type == "screen_share_start":
-                    await room.start_screen_share(me)
+                    await room.start_screen_share(me, str(msg.get("kind", "screen")))
                 elif msg_type == "screen_share_stop":
                     await room.stop_screen_share(me)
                 elif msg_type == "video_frame":

@@ -90,6 +90,25 @@ def test_screen_share_reaches_gemini_and_the_room(live_client):
             assert lv.STATE["blobs"].count("image/jpeg") == before
 
 
+def test_phone_camera_share_is_labelled_as_a_camera(live_client):
+    """A phone's back camera pointed at a monitor uses the same frame path; the room and Gemini are told it's a camera."""
+    inc = live_client.post("/api/demo/trigger").json()
+    frame = base64.b64encode(b"\xff\xd8\xff fake camera frame").decode()
+    with live_client.websocket_connect(f"/ws/voice/{inc['id']}?name=Anna") as anna:
+        recv(anna)
+        with live_client.websocket_connect(f"/ws/voice/{inc['id']}?name=Liju") as liju:
+            recv(liju)
+            anna.send_json({"type": "screen_share_start", "kind": "camera"})
+            assert _recv_until(liju, "screen_share_started", limit=40)["kind"] == "camera"
+            anna.send_json({"type": "video_frame", "data": frame})
+            assert _recv_until(liju, "screen_frame", limit=40)["kind"] == "camera"
+            _wait_for(lambda: any("phone camera" in t for t in lv.STATE["spoken"]))
+            liju.send_json({"type": "screen_share_start"})
+            assert "already sharing their camera" in _recv_until(liju, "error", limit=40)["message"]
+            anna.send_json({"type": "screen_share_stop"})
+            _wait_for(lambda: any("stopped sharing their camera" in t for t in lv.STATE["spoken"]))
+
+
 def test_live_options_are_requested(live_client):
     inc = live_client.post("/api/demo/trigger").json()
     with live_client.websocket_connect(f"/ws/voice/{inc['id']}") as ws:
