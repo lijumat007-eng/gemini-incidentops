@@ -181,12 +181,14 @@ def create_app(custom_db_path: str | None = None, config_dir: str | Path | None 
 
     @app.get("/api/projects")
     async def list_projects():
+        sn_err = (poller.last_error or servicenow.last_error) or None
         return {
             "global_policies": registry.global_policies.model_dump(),
             "projects": [p.model_dump() for p in registry.list_projects()],
             "operator_key_required": bool(settings.operator_api_key),
-            "servicenow_live": servicenow.is_pdi,  # Demo incidents then open real ServiceNow tickets
-            "servicenow_error": poller.last_error or None,
+            "servicenow_live": servicenow.is_pdi,  # Demo incidents attempt real ServiceNow tickets, with mock fallback
+            "servicenow_error": sn_err,
+            "servicenow_fallback_mock": bool(servicenow.is_pdi and sn_err),
             "servicenow_instance_url": settings.servicenow_instance_url if servicenow.is_pdi else None,
         }
 
@@ -225,10 +227,12 @@ def create_app(custom_db_path: str | None = None, config_dir: str | Path | None 
 
     @app.get("/api/health")
     async def health() -> dict[str, Any]:
+        sn_err = (poller.last_error or servicenow.last_error) or None
         return {
             "status": "ok",
             "servicenow_mode": settings.servicenow_mode,
-            "servicenow_error": poller.last_error or None,
+            "servicenow_error": sn_err,
+            "servicenow_fallback_mock": bool(servicenow.is_pdi and sn_err),
             "gemini_mode": settings.gemini_mode,
             "email_mode": settings.email_mode,
             "live_model": settings.gemini_live_model,

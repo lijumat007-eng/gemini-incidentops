@@ -280,25 +280,71 @@ def test_pdi_unreachable_on_boot_surfaces_error_and_clears_on_recovery(tmp_path,
         assert c.get("/api/projects").json()["servicenow_error"] is None
 
 
-def test_demo_trigger_returns_503_when_pdi_unreachable(tmp_path, monkeypatch, config_dir):
+def test_demo_trigger_falls_back_to_mock_and_surfaces_error_when_pdi_down(tmp_path, monkeypatch, config_dir):
     import httpx
     from fastapi.testclient import TestClient
+    import app.tools.servicenow_adapter as sn
     from app.main import create_app
     from app.tools.servicenow_adapter import ServiceNowAdapter
 
-    async def timeout_create(self, *args, **kwargs):
-        req = httpx.Request("POST", "https://dev1.service-now.com/api/now/table/incident")
-        raise httpx.ConnectTimeout("connect timed out", request=req)
+    class FailingPdiClient:
+        def __init__(self, *args, **kwargs):
+            pass
 
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def post(self, url, **kwargs):
+            req = httpx.Request("POST", url)
+            resp = httpx.Response(500, request=req)
+            raise httpx.HTTPStatusError("Internal Server Error", request=req, response=resp)
+
+        async def patch(self, url, **kwargs):
+            req = httpx.Request("PATCH", url)
+            raise httpx.ConnectTimeout("connect timed out", request=req)
+
+        async def get(self, url, **kwargs):
+            req = httpx.Request("GET", url)
+            resp = httpx.Response(500, request=req)
+            raise httpx.HTTPStatusError("Internal Server Error", request=req, response=resp)
+
+    monkeypatch.setattr(sn.httpx, "AsyncClient", FailingPdiClient)
     monkeypatch.setattr(ServiceNowAdapter, "query_incidents", lambda *a, **k: asyncio.sleep(0, []))
     monkeypatch.setattr(ServiceNowAdapter, "get_tickets", lambda self, ids: asyncio.sleep(0, []))
-    monkeypatch.setattr(ServiceNowAdapter, "create_or_link_incident", timeout_create)
     monkeypatch.setattr(settings, "servicenow_mode", "pdi")
     monkeypatch.setattr(settings, "servicenow_instance_url", "https://dev1.service-now.com")
     monkeypatch.setattr(settings, "servicenow_user", "incidentops.integration")
     monkeypatch.setattr(settings, "servicenow_password", "pw")
 
     with TestClient(create_app(custom_db_path=str(tmp_path / "pdi_intake_down.db"), config_dir=config_dir)) as c:
-        resp = c.post("/api/demo/trigger")
-        assert resp.status_code == 503
-        assert "hibernating" in resp.json()["detail"]
+        resp = c.post("/api/demo/trigger?skip_voice=true")
+        assert resp.status_code == 200
+        inc = resp.json()
+        assert inc["servicenow_number"].startswith("INC")
+
+        health = c.get("/api/health").json()
+        assert "HTTP 500" in (health["servicenow_error"] or "")
+        assert health["servicenow_fallback_mock"] is True
+        proj = c.get("/api/projects").json()
+        assert "HTTP 500" in (proj["servicenow_error"] or "")
+        assert proj["servicenow_fallback_mock"] is True
+
+        upd = asyncio.run(
+            c.app.state.graph.servicenow.update_incident_state(
+                inc["servicenow_sys_id"], state="6", work_note="done", close_code="Solution provided"
+            )
+        )
+        assert upd["mode"] == "mock"
+        assert upd["state"] == "6"
+
+        # Real PDI sys_id (not in mock_servicenow_incidents) still tries PDI and falls back cleanly on timeout.
+        real_upd = asyncio.run(
+            c.app.state.graph.servicenow.update_incident_state(
+                "REAL_PDI_SYS_ID", state="6", work_note="done", close_code="Solution provided"
+            )
+        )
+        assert real_upd["mode"] == "mock_fallback"
+        assert "timed out" in c.app.state.graph.servicenow.last_error

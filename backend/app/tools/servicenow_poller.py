@@ -82,6 +82,8 @@ class ServiceNowPoller:
             if history:
                 self._history_synced = True
             self.last_error = ""
+            if hasattr(self.adapter, "last_error"):
+                self.adapter.last_error = ""
             return results
         except Exception as exc:
             self.last_error = format_servicenow_error(exc)

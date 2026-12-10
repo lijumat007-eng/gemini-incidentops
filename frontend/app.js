@@ -411,7 +411,7 @@ function Dashboard({ incidents, activeProjectId, projects, onOpen, onNew, onDemo
       {servicenowError && (
         <div className="warn-box" role="status">
           <span>
-            <strong>ServiceNow PDI unavailable:</strong> {servicenowError} Retrying automatically.
+            <strong>ServiceNow PDI is down — mock ServiceNow mode is active:</strong> {servicenowError} New incidents and updates run locally while retrying automatically.
           </span>
           {servicenowUrl && (
             <a className="btn btn-sm" href={servicenowUrl} target="_blank" rel="noreferrer">Open PDI to wake</a>
@@ -1945,8 +1945,8 @@ function App() {
         <Menu button={(toggle) => <button className="btn btn-primary" onClick={toggle}>New incident ▾</button>}>
           <button onClick={() => setNewOpen(true)}>Report an incident…</button>
           <hr />
-          <div className="menu-label" title={servicenowLive ? "Creates a real ServiceNow ticket (PDI mode)" : ""}>
-            Demo{servicenowLive ? " · creates a real ServiceNow ticket" : ""}
+          <div className="menu-label" title={servicenowLive && !servicenowError ? "Creates a real ServiceNow ticket (PDI mode)" : servicenowError || ""}>
+            Demo{servicenowLive ? (servicenowError ? " · PDI down, using mock fallback" : " · creates a real ServiceNow ticket") : ""}
           </div>
           <button onClick={() => triggerDemo(false)}>P1 failure with War Room<div className="menu-sub">Assistant waits for you to discuss</div></button>
           <button onClick={() => triggerDemo(true)}>P2 failure, straight to approval<div className="menu-sub">Diagnosis is clear, no discussion</div></button>
