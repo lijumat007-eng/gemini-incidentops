@@ -4,9 +4,13 @@ matching the Build with Google Gemini visual theme and embedding live prototype 
 
 Usage (from repo root):
     uv run --with playwright python scripts/build_prototype_deck.py
+    uv run --with playwright python scripts/build_prototype_deck.py --include-judge-key
 """
-from pathlib import Path
+import argparse
 import html
+import os
+from pathlib import Path
+import subprocess
 from playwright.sync_api import sync_playwright
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -16,6 +20,26 @@ OUT_PDF = ROOT / "Gemini IncidentOps — Prototype Deck.pdf"
 
 CLOUDRUN_URL = "https://gemini-incidentops-605009415971.us-central1.run.app"
 GITHUB_URL = "https://github.com/lijumat007-eng/gemini-incidentops"
+GCP_PROJECT = "gemini-inc-ops-hackathon"
+
+
+def fetch_operator_key() -> str:
+    """Resolve OPERATOR_API_KEY from env or Secret Manager without writing it into tracked files."""
+    env_key = os.environ.get("OPERATOR_API_KEY", "").strip()
+    if env_key:
+        return env_key
+    return subprocess.check_output(
+        [
+            "gcloud.cmd",
+            "secrets",
+            "versions",
+            "access",
+            "latest",
+            "--secret=incidentops-operator-api-key",
+            f"--project={GCP_PROJECT}",
+        ],
+        text=True,
+    ).strip()
 
 
 def img_uri(name: str) -> str:
@@ -40,7 +64,7 @@ def header_bar() -> str:
     """
 
 
-def build_html() -> str:
+def build_html(operator_key: str = "") -> str:
     s52 = img_uri("shot_52s.png")
     s72 = img_uri("shot_72s.png")
     s96 = img_uri("shot_96s.png")
@@ -135,10 +159,10 @@ def build_html() -> str:
   .cover-bottom {{
     background: #ffffff;
     color: #0f172a;
-    padding: 28px 84px 32px;
+    padding: 22px 84px 24px;
     display: grid;
     grid-template-columns: 230px 1fr;
-    row-gap: 10px;
+    row-gap: 8px;
     column-gap: 24px;
     font-size: 17px;
     border-bottom: 10px solid #022b6d;
@@ -499,6 +523,11 @@ def build_html() -> str:
       <div class="val">Liju Mathew</div>
       <div class="lbl">Live Prototype :</div>
       <div class="val">{html.escape(CLOUDRUN_URL)}</div>
+      {(
+          '<div class="lbl">Judge Access Key :</div>'
+          f'<div class="val"><code>{html.escape(operator_key)}</code> '
+          '<span style="font-size:13px;font-weight:400;color:#475569;">(only prompted on Approve / View email actions)</span></div>'
+      ) if operator_key else ''}
     </div>
   </section>
 
@@ -849,11 +878,11 @@ def build_html() -> str:
     <div class="body">
       <div>
         <h1 class="stitle">Working Prototype Screens (Captured Live on Cloud Run)</h1>
-        <p class="slead">End-to-end execution of ServiceNow ticket <code>INC0010087</code> on <code>gemini-incidentops-605009415971.us-central1.run.app</code>.</p>
+        <p class="slead">End-to-end execution of ServiceNow ticket <code>INC0010088</code> on <code>gemini-incidentops-605009415971.us-central1.run.app</code>.</p>
         <div class="shot-grid">
           <div class="shot-card">
-            <img src="{s52}" alt="Live IncidentOps Queue" />
-            <div class="shot-cap">1. Real ServiceNow Queue Sync <span>INC0010087 &amp; History</span></div>
+            <img src="{s52}" alt="Live ServiceNow PDI UI" />
+            <div class="shot-cap">1. Live ServiceNow PDI UI <span>INC0010088 • In Progress + Work Notes</span></div>
           </div>
           <div class="shot-card">
             <img src="{s72}" alt="Grounded Diagnosis and Evidence" />
@@ -861,11 +890,11 @@ def build_html() -> str:
           </div>
           <div class="shot-card">
             <img src="{s96}" alt="Live Voice War Room" />
-            <div class="shot-cap">3. Live Voice War Room (Gemini 3.8 Aoede) <span>WS RTT 304ms • Live Transcript</span></div>
+            <div class="shot-cap">3. Live Voice War Room (Gemini 3.8 Aoede) <span>WS RTT 336ms • Live Hinglish</span></div>
           </div>
           <div class="shot-card">
             <img src="{s124}" alt="Resolved and Learning Card Saved" />
-            <div class="shot-cap">4. Verified Postgres Fix &amp; Learning Card <span>Post-Check PASSED • Saved</span></div>
+            <div class="shot-cap">4. Verified Postgres Fix &amp; Learning Card <span>Post-Check PASSED • Resolved</span></div>
           </div>
         </div>
       </div>
@@ -883,8 +912,8 @@ def build_html() -> str:
 
         <div class="grid-2" style="margin-bottom: 18px; align-items: center;">
           <div class="shot-card">
-            <img src="{s144}" style="height: 235px; object-fit: cover; object-position: center;" alt="ServiceNow Ticket Resolved Verification" />
-            <div class="shot-cap">Live ServiceNow Closure Verification <span>State: Resolved (6) • Solution provided</span></div>
+            <img src="{s144}" style="height: 235px; object-fit: cover; object-position: top center;" alt="ServiceNow Ticket Resolved Verification" />
+            <div class="shot-cap">Live ServiceNow Closure Verification <span>INC0010088 • State: Resolved</span></div>
           </div>
           <div class="card">
             <div class="kicker">How This Helps Other Enterprises</div>
@@ -900,7 +929,7 @@ def build_html() -> str:
 
         <div class="grid-3">
           <div class="card blue">
-            <div class="stat">181 / 181</div>
+            <div class="stat">191 / 191</div>
             <h3>Verified Automated Tests</h3>
             <p>Full <code>pytest</code> suite + ADK <code>eval</code> sets (<code>triage/</code> &amp; <code>war_room/</code>) + Gemini Live smoke verification.</p>
           </div>
@@ -937,6 +966,11 @@ def build_html() -> str:
         <span class="badge-dark">Prototype: {html.escape(CLOUDRUN_URL)}</span>
         <span class="badge-dark">GitHub: {html.escape(GITHUB_URL)}</span>
       </div>
+      {(
+          '<div class="badge-dark" style="margin-top: 14px; background: rgba(15, 23, 42, 0.72); border-color: rgba(148, 163, 184, 0.45); font-size: 14px;">'
+          f'Judge Live Access (Approve / View email): Operator Key = <strong style="color:#ffffff;font-family:monospace;">{html.escape(operator_key)}</strong>'
+          '</div>'
+      ) if operator_key else ''}
     </div>
   </section>
 
@@ -946,8 +980,18 @@ def build_html() -> str:
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--include-judge-key",
+        action="store_true",
+        help="Inject OPERATOR_API_KEY (from env or GCP Secret Manager) onto Slides 1 and 10 for private hackathon judging upload.",
+    )
+    args = parser.parse_args()
+
+    operator_key = fetch_operator_key() if args.include_judge_key else os.environ.get("OPERATOR_API_KEY", "").strip()
+
     OUT_HTML.parent.mkdir(parents=True, exist_ok=True)
-    OUT_HTML.write_text(build_html(), encoding="utf-8")
+    OUT_HTML.write_text(build_html(operator_key=operator_key), encoding="utf-8")
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
