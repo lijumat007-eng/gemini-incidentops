@@ -9,6 +9,7 @@ from app.models import utc_now
 from app.store.database import IncidentStore
 
 logger = logging.getLogger(__name__)
+_PDI_TIMEOUT_SEC = 5.0
 
 
 def format_servicenow_error(exc: Exception) -> str:
@@ -37,6 +38,18 @@ class ServiceNowAdapter:
         self.settings = settings
         self.store = store
         self.last_error: str = ""
+        self._poll_error: str = ""
+
+    def mark_poll_failed(self, reason: str) -> None:
+        """Remember that background/manual PDI polling failed so intake can skip waiting on a dead PDI."""
+        self._poll_error = reason
+        if reason and not self.last_error:
+            self.last_error = reason
+
+    def mark_poll_succeeded(self) -> None:
+        """Clear PDI offline state after a successful poll."""
+        self._poll_error = ""
+        self.last_error = ""
 
     @property
     def is_pdi(self) -> bool:
@@ -140,6 +153,11 @@ class ServiceNowAdapter:
             return {"sys_id": existing_sys_id, "number": existing_number, "state": "2", "mode": "linked"}
 
         if self.is_pdi:
+            if self._poll_error:
+                self.last_error = self._poll_error
+                return self._mock_create_incident(
+                    short_description, description, severity, existing_number, mode="mock_fallback"
+                )
             url = f"{self.settings.servicenow_instance_url.rstrip('/')}/api/now/table/incident"
             payload = {
                 "short_description": short_description,
@@ -149,7 +167,7 @@ class ServiceNowAdapter:
                 "work_notes": "Auto-triaged by Gemini IncidentOps ADK 2.0.",
             }
             try:
-                async with httpx.AsyncClient(timeout=15.0) as client:
+                async with httpx.AsyncClient(timeout=_PDI_TIMEOUT_SEC) as client:
                     resp = await client.post(url, json=payload, auth=self._auth(), headers={"Accept": "application/json"})
                     resp.raise_for_status()
                     result = resp.json()["result"]
@@ -169,11 +187,11 @@ class ServiceNowAdapter:
         params = {"sysparm_query": query, "sysparm_limit": str(limit), "sysparm_exclude_reference_link": "true"}
         if fields:
             params["sysparm_fields"] = ",".join(fields)
-        async with httpx.AsyncClient(timeout=15.0) as client:
+        async with httpx.AsyncClient(timeout=_PDI_TIMEOUT_SEC) as client:
             resp = await client.get(url, params=params, auth=self._auth(), headers={"Accept": "application/json"})
             resp.raise_for_status()
             rows = resp.json().get("result", [])
-            self.last_error = ""
+            self.mark_poll_succeeded()
             return rows
 
     async def get_tickets(self, sys_ids: list[str]) -> list[dict[str, Any]]:
@@ -187,11 +205,11 @@ class ServiceNowAdapter:
             "sysparm_limit": str(len(sys_ids)),
             "sysparm_exclude_reference_link": "true",
         }
-        async with httpx.AsyncClient(timeout=15.0) as client:
+        async with httpx.AsyncClient(timeout=_PDI_TIMEOUT_SEC) as client:
             resp = await client.get(url, params=params, auth=self._auth(), headers={"Accept": "application/json"})
             resp.raise_for_status()
             rows = resp.json().get("result", [])
-            self.last_error = ""
+            self.mark_poll_succeeded()
             return rows
 
     async def set_assignment_group(self, sys_id: str, group_name: str, work_note: str) -> dict[str, Any]:
@@ -199,7 +217,7 @@ class ServiceNowAdapter:
         if self.is_pdi and not self._is_mock_ticket(sys_id):
             base = self.settings.servicenow_instance_url.rstrip("/")
             try:
-                async with httpx.AsyncClient(timeout=15.0) as client:
+                async with httpx.AsyncClient(timeout=_PDI_TIMEOUT_SEC) as client:
                     resp = await client.get(f"{base}/api/now/table/sys_user_group",
                                             params={"sysparm_query": f"name={group_name}", "sysparm_fields": "sys_id",
                                                     "sysparm_limit": "1"},
@@ -228,7 +246,7 @@ class ServiceNowAdapter:
         if self.is_pdi and not self._is_mock_ticket(sys_id):
             url = f"{self.settings.servicenow_instance_url.rstrip('/')}/api/now/table/incident/{sys_id}"
             try:
-                async with httpx.AsyncClient(timeout=15.0) as client:
+                async with httpx.AsyncClient(timeout=_PDI_TIMEOUT_SEC) as client:
                     resp = await client.patch(url, json={"work_notes": work_note}, auth=self._auth(),
                                               headers={"Accept": "application/json"})
                     resp.raise_for_status()
@@ -250,7 +268,7 @@ class ServiceNowAdapter:
                 payload["close_code"] = close_code or "Solution provided"
                 payload["close_notes"] = close_notes or work_note
             try:
-                async with httpx.AsyncClient(timeout=15.0) as client:
+                async with httpx.AsyncClient(timeout=_PDI_TIMEOUT_SEC) as client:
                     resp = await client.patch(url, json=payload, auth=self._auth(), headers={"Accept": "application/json"})
                     resp.raise_for_status()
                     result = resp.json()["result"]
@@ -271,8 +289,14 @@ class ServiceNowAdapter:
         incident_number: str,
         short_description: str,
         description: str,
+        incident_sys_id: str | None = None,
     ) -> dict[str, Any]:
-        if self.is_pdi:
+        if self.is_pdi and self._poll_error:
+            self.last_error = self._poll_error
+            return self._mock_create_change_request(
+                incident_number, short_description, description, mode="mock_fallback"
+            )
+        if self.is_pdi and not self._is_mock_ticket(incident_sys_id or ""):
             url = f"{self.settings.servicenow_instance_url.rstrip('/')}/api/now/table/change_request"
             payload = {
                 "short_description": short_description,
@@ -281,7 +305,7 @@ class ServiceNowAdapter:
                 "state": "-5",  # New / Assess
             }
             try:
-                async with httpx.AsyncClient(timeout=15.0) as client:
+                async with httpx.AsyncClient(timeout=_PDI_TIMEOUT_SEC) as client:
                     resp = await client.post(url, json=payload, auth=self._auth(), headers={"Accept": "application/json"})
                     resp.raise_for_status()
                     result = resp.json()["result"]

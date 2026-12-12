@@ -82,11 +82,15 @@ class ServiceNowPoller:
             if history:
                 self._history_synced = True
             self.last_error = ""
-            if hasattr(self.adapter, "last_error"):
+            if hasattr(self.adapter, "mark_poll_succeeded"):
+                self.adapter.mark_poll_succeeded()
+            elif hasattr(self.adapter, "last_error"):
                 self.adapter.last_error = ""
             return results
         except Exception as exc:
             self.last_error = format_servicenow_error(exc)
+            if hasattr(self.adapter, "mark_poll_failed"):
+                self.adapter.mark_poll_failed(self.last_error)
             raise
 
     async def poll_once(self) -> list[dict[str, Any]]:
@@ -125,8 +129,11 @@ class ServiceNowPoller:
                 raise
             except Exception as exc:
                 self.last_error = format_servicenow_error(exc)
+                if hasattr(self.adapter, "mark_poll_failed"):
+                    self.adapter.mark_poll_failed(self.last_error)
                 logger.warning("ServiceNow poll failed: %s", self.last_error)
-            await asyncio.sleep(max(5, self.source.poll.interval_sec))
+            delay = max(120, self.source.poll.interval_sec) if self.last_error else max(5, self.source.poll.interval_sec)
+            await asyncio.sleep(delay)
 
     def start_background(self) -> None:
         if self.enabled and self._task is None:

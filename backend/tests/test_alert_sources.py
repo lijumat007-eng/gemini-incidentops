@@ -348,3 +348,88 @@ def test_demo_trigger_falls_back_to_mock_and_surfaces_error_when_pdi_down(tmp_pa
         )
         assert real_upd["mode"] == "mock_fallback"
         assert "timed out" in c.app.state.graph.servicenow.last_error
+
+
+def test_poll_failure_skips_slow_pdi_waits_and_exposes_status_variants(tmp_path, monkeypatch, config_dir):
+    import httpx
+    from fastapi.testclient import TestClient
+    import app.tools.servicenow_adapter as sn
+    from app.main import create_app
+    from app.tools.servicenow_adapter import ServiceNowAdapter
+
+    # Local mock mode exposes servicenow_status='mock'.
+    with TestClient(create_app(custom_db_path=str(tmp_path / "local_mock.db"), config_dir=config_dir)) as c:
+        assert c.get("/api/projects").json()["servicenow_status"] == "mock"
+        assert c.get("/api/health").json()["servicenow_status"] == "mock"
+
+    # When PDI polling detects HTTP 502 on boot, demo trigger and change creation fall back instantly
+    # without issuing blocking outbound HTTP calls, and status switches to 'live' when poll recovers.
+    fail_poll = True
+    outbound_calls: list[tuple[str, str]] = []
+
+    class TrackingClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def get(self, url, **kwargs):
+            outbound_calls.append(("GET", url))
+            if fail_poll:
+                req = httpx.Request("GET", url)
+                resp = httpx.Response(502, request=req)
+                raise httpx.HTTPStatusError("Bad Gateway", request=req, response=resp)
+
+            class OkResp:
+                def raise_for_status(self):
+                    pass
+
+                def json(self):
+                    return {"result": []}
+
+            return OkResp()
+
+        async def post(self, url, **kwargs):
+            outbound_calls.append(("POST", url))
+            raise AssertionError(f"Unexpected blocking POST to dead PDI: {url}")
+
+    monkeypatch.setattr(sn.httpx, "AsyncClient", TrackingClient)
+    monkeypatch.setattr(ServiceNowAdapter, "get_tickets", lambda self, ids: asyncio.sleep(0, []))
+    monkeypatch.setattr(settings, "servicenow_mode", "pdi")
+    monkeypatch.setattr(settings, "servicenow_instance_url", "https://dev1.service-now.com")
+    monkeypatch.setattr(settings, "servicenow_user", "incidentops.integration")
+    monkeypatch.setattr(settings, "servicenow_password", "pw")
+
+    with TestClient(create_app(custom_db_path=str(tmp_path / "fast_fallback.db"), config_dir=config_dir)) as c:
+        proj = c.get("/api/projects").json()
+        assert proj["servicenow_status"] == "mock_fallback"
+        assert proj["servicenow_fallback_mock"] is True
+        outbound_calls.clear()
+
+        demo = c.post("/api/demo/trigger?skip_voice=true")
+        assert demo.status_code == 200
+        inc = demo.json()
+        assert inc["servicenow_number"].startswith("INC")
+
+        chg = asyncio.run(
+            c.app.state.graph.servicenow.create_change_request(
+                incident_number=inc["servicenow_number"],
+                short_description="Fix config",
+                description="Diff",
+                incident_sys_id=inc["servicenow_sys_id"],
+            )
+        )
+        assert chg["mode"] == "mock_fallback"
+        assert chg["number"].startswith("CHG")
+        assert outbound_calls == []  # zero blocking POSTs while poller sees PDI offline
+
+        fail_poll = False
+        assert c.post("/api/servicenow/poll").status_code == 200
+        recovered = c.get("/api/projects").json()
+        assert recovered["servicenow_status"] == "live"
+        assert recovered["servicenow_fallback_mock"] is False
+        assert recovered["servicenow_error"] is None

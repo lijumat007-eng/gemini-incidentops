@@ -366,7 +366,7 @@ function ResolutionTime({ activeProjectId, resolvedCount }) {
   );
 }
 
-function Dashboard({ incidents, activeProjectId, projects, onOpen, onNew, onDemo, servicenowError, servicenowUrl }) {
+function Dashboard({ incidents, activeProjectId, projects, onOpen, onNew, onDemo, servicenowStatus, servicenowError }) {
   const [view, setView] = useState("open");      // open | resolved | all
   const [focus, setFocus] = useState(null);      // approval | discussion | person | null
 
@@ -408,14 +408,22 @@ function Dashboard({ incidents, activeProjectId, projects, onOpen, onNew, onDemo
         </div>
       </div>
 
-      {servicenowError && (
-        <div className="warn-box" role="status">
-          <span>
-            <strong>ServiceNow PDI is down — mock ServiceNow mode is active:</strong> {servicenowError} New incidents and updates run locally while retrying automatically.
+      {servicenowStatus && (
+        <div
+          className={`sn-banner ${servicenowStatus === "live" ? "live" : servicenowStatus === "mock_fallback" ? "mock" : ""}`}
+          role="status"
+          title={servicenowError || ""}
+        >
+          <span className={`pill ${servicenowStatus === "live" ? "ok" : servicenowStatus === "mock_fallback" ? "warn" : ""}`}>
+            {servicenowStatus === "live" ? "ServiceNow: Live" : "ServiceNow: Mock"}
           </span>
-          {servicenowUrl && (
-            <a className="btn btn-sm" href={servicenowUrl} target="_blank" rel="noreferrer">Open PDI to wake</a>
-          )}
+          <span>
+            {servicenowStatus === "live"
+              ? "Connected to live ServiceNow PDI — new tickets sync automatically and resolutions write back."
+              : servicenowStatus === "mock_fallback"
+                ? "External ServiceNow PDI is offline — running in local mock mode so demos, War Room, and approvals work end-to-end."
+                : "Running in local simulated ServiceNow mode for tickets and change requests."}
+          </span>
         </div>
       )}
 
@@ -1857,9 +1865,8 @@ function AdminPage({ projects, onSaved, onBack }) {
 
 function App() {
   const [projects, setProjects] = useState([]);
-  const [servicenowLive, setServicenowLive] = useState(false);
+  const [servicenowStatus, setServicenowStatus] = useState(null);
   const [servicenowError, setServicenowError] = useState(null);
-  const [servicenowUrl, setServicenowUrl] = useState(null);
   const [activeProjectId, setActiveProjectId] = useState(readStore("incidentops_project", "ALL"));
   const [incidents, setIncidents] = useState([]);
   const [learningCards, setLearningCards] = useState([]);
@@ -1883,9 +1890,11 @@ function App() {
         fetch("/api/learning-cards").then((r) => r.json()),
       ]);
       setProjects(projData.projects || []);
-      setServicenowLive(!!projData.servicenow_live);
+      setServicenowStatus(
+        projData.servicenow_status ||
+        (projData.servicenow_live ? (projData.servicenow_error ? "mock_fallback" : "live") : "mock")
+      );
       setServicenowError(projData.servicenow_error || null);
-      setServicenowUrl(projData.servicenow_instance_url || null);
       setIncidents(incs);
       setLearningCards(cards);
     } catch (err) {
@@ -1945,8 +1954,8 @@ function App() {
         <Menu button={(toggle) => <button className="btn btn-primary" onClick={toggle}>New incident ▾</button>}>
           <button onClick={() => setNewOpen(true)}>Report an incident…</button>
           <hr />
-          <div className="menu-label" title={servicenowLive && !servicenowError ? "Creates a real ServiceNow ticket (PDI mode)" : servicenowError || ""}>
-            Demo{servicenowLive ? (servicenowError ? " · PDI down, using mock fallback" : " · creates a real ServiceNow ticket") : ""}
+          <div className="menu-label" title={servicenowStatus === "live" ? "Creates a real ServiceNow ticket (PDI mode)" : servicenowError || "Simulated ServiceNow ticket"}>
+            Demo · {servicenowStatus === "live" ? "creates live ServiceNow ticket" : "mock ServiceNow ticket"}
           </div>
           <button onClick={() => triggerDemo(false)}>P1 failure with War Room<div className="menu-sub">Assistant waits for you to discuss</div></button>
           <button onClick={() => triggerDemo(true)}>P2 failure, straight to approval<div className="menu-sub">Diagnosis is clear, no discussion</div></button>
@@ -1962,8 +1971,8 @@ function App() {
           onOpen={openIncident}
           onNew={() => setNewOpen(true)}
           onDemo={triggerDemo}
+          servicenowStatus={servicenowStatus}
           servicenowError={servicenowError}
-          servicenowUrl={servicenowUrl}
         />
       )}
 

@@ -1717,6 +1717,7 @@ class IncidentWorkflowGraph:
                     incident_number=incident.servicenow_number or incident.id,
                     short_description=proposal.title,
                     description=proposal.diff_summary,
+                    incident_sys_id=incident.servicenow_sys_id,
                 )
                 execution = ExecutionResult(
                     remedy=proposal.remedy,
